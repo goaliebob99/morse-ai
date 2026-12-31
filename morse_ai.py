@@ -8,7 +8,8 @@ morse_ai.py - neural-network Morse (CW) decoder for weak signals.
   python morse_ai.py listen --learn                same, and keep learning from what it hears
   python morse_ai.py listen --learn --rig localhost:4532 --scan auto
                                                    tune up and down the ham bands, learning
-  python morse_ai.py contest --call W1AW --sent 05 copy a contest while you do the sending
+  python morse_ai.py contest --call K9SAT --n1mm   copy a contest alongside N1MM Logger+
+  python morse_ai.py eartest                       your ears against the decoder, scored
   python morse_ai.py bands                         show the built-in CW frequencies
   python morse_ai.py study band.wav                learn from a long recording, no transcript
   python morse_ai.py decode recording.wav          decode a WAV file
@@ -40,6 +41,7 @@ MORSE = {
     "8": "---..", "9": "----.", "/": "-..-.", "?": "..--..", ".": ".-.-.-",
     ",": "--..--", "=": "-...-",
 }
+DITS = {c: sum(1 if e == "." else 3 for e in m) + len(m) - 1 for c, m in MORSE.items()}
 CHARS = " " + "".join(MORSE)                    # network class = index + 1
 C2I = {c: i + 1 for i, c in enumerate(CHARS)}   # class 0 is the CTC "blank"
 
@@ -67,7 +69,12 @@ def random_text(rng, n):
     out = ""
     while len(out) < n:
         r = rng.random()
-        if r < 0.30:
+        if r < 0.12:                             # contest reports, full and cut numbers
+            num = f"{rng.integers(1, 3000):0{rng.integers(2, 5)}d}"
+            if rng.random() < .3:
+                num = num.replace("0", "T").replace("9", "N")
+            w = "5NN " + num
+        elif r < 0.30:
             w = WORDS[rng.integers(len(WORDS))]
         elif r < 0.50:
             w = pick(L, rng.integers(1, 3)) + pick(D, 1) + pick(L, rng.integers(1, 4))
@@ -122,7 +129,7 @@ def slow_noise(rng, n, fs, rate):
 
 def random_keying(rng, n):
     """A random operator somewhere in the middle of sending."""
-    wpm = rng.uniform(9, 36)
+    wpm = rng.uniform(9, 42)
     dur = n / BB_FS
     text = random_text(rng, int(dur * wpm / 60 * 6.5) + 6)
     iv, spans = key_text(rng, text, wpm, sloppy=rng.choice([0, .05, .1, .16]),
@@ -150,6 +157,11 @@ def synth(rng, n, snr_lo, snr_hi):
     if rng.random() < 0.5:                       # QSB: fading
         amp = 10 ** (rng.uniform(1, 5) * slow_noise(rng, n, BB_FS, rng.uniform(.1, 1)) / 20)
         amp = np.minimum(amp, 2)
+    if rng.random() < 0.2:                       # flutter and selective fading (Rayleigh)
+        rate = rng.uniform(.2, 6)
+        z = slow_noise(rng, n, BB_FS, rate) + 1j * slow_noise(rng, n, BB_FS, rate)
+        k = rng.uniform(.5, 4)                   # steady part against the scattered part
+        amp = np.minimum(np.abs(math.sqrt(k / (k + 1)) + z / math.sqrt(2 * (k + 1))), 2)
     f = rng.uniform(-12, 12) + rng.uniform(0, 3) * slow_noise(rng, n, BB_FS, .15)
     x = env * amp * np.exp(2j * np.pi * np.cumsum(f) / BB_FS + 1j * rng.uniform(0, 6.28))
     snr = rng.uniform(snr_lo, snr_hi)
@@ -417,7 +429,8 @@ class Decoder:
             t += a
             # Timing can shift slightly between readings, so look back a little and
             # skip whatever has already been reported.
-            if not since - 0.15 <= t < until or t <= self.last_t:
+            # A word space only shows once the next letter starts, so it may come late.
+            if t >= until or t <= self.last_t or (t < since - 0.15 and c != " "):
                 continue
             if c == self.last and (c == " " or t - self.last_t < 0.12):
                 continue
@@ -797,12 +810,13 @@ class MultiDecoder(Decoder):
                 self.tracks.append(k)
             for c, t, p in res[i]:
                 t += a
-                if not since - .15 <= t < until or t <= k["last_t"]:
+                if t >= until or t <= k["last_t"] or (t < since - .15 and c != " "):
                     continue
                 if c == k["last"] and (c == " " or t - k["last_t"] < .12):
                     continue
                 out.append((c, t, p, k["f"]))
                 k["last"], k["last_t"], k["seen"], k["n"] = c, t, end, k["n"] + 1
+            k["lp"] = (a, lp[i])                 # kept so doubtful words can be re-read
         return sorted(out, key=lambda c: c[1])
 
 
@@ -819,10 +833,191 @@ def uncut(tok):
     return tok
 
 
+class CallBook:
+    """Re-reads doubtful callsigns with a list of active stations in mind, the way an
+    operator does. Every similar call is scored against the actual signal, so clear
+    copy of a station that is not on the list still wins."""
+    LISTED = 5.0        # head start, in nats, for a call known to be active
+
+    def __init__(self, calls):
+        self.calls = sorted({c for c in calls if 3 <= len(c) <= 10 and CALL.fullmatch(c)})
+        self.set, self.recent = set(self.calls), {}
+        self.mat = np.zeros((len(self.calls), 10), np.uint8)
+        for i, c in enumerate(self.calls):
+            self.mat[i, :len(c)] = np.frombuffer(c.encode(), np.uint8)
+        self.len = np.array([len(c) for c in self.calls], int)
+
+    def near(self, text, most):
+        """All listed calls within `most` edits of text."""
+        if not self.calls:
+            return []
+        t = text.encode()
+        n = len(self.calls)
+        prev = np.tile(np.arange(11), (n, 1))    # distance from "" to each prefix
+        for i, ch in enumerate(t, 1):
+            cur = np.empty_like(prev)
+            cur[:, 0] = i
+            for j in range(1, 11):
+                cur[:, j] = np.minimum(np.minimum(prev[:, j], cur[:, j - 1]) + 1,
+                                       prev[:, j - 1] + (self.mat[:, j - 1] != ch))
+            prev = cur
+        d = prev[np.arange(n), self.len]
+        idx = np.nonzero(d <= most)[0]
+        return [self.calls[i] for i in idx[np.argsort(d[idx])][:400]]
+
+    def read(self, lp, text):
+        """Best callsign for this stretch of signal: (text, confidence, listed)."""
+        cands = self.near(text, 1 if len(text) < 4 else 2 if len(text) < 6 else 3)
+        cands += [c for c in self.recent if c not in cands and edit_distance(c, text) <= 3]
+        if text not in cands:
+            cands.append(text)
+        cands = [c for c in cands if len(c) < len(lp)]
+        if not cands:
+            return text, 0.0, False
+        lp = lp.clone()
+        lp[:, 0] = torch.logaddexp(lp[:, 0], lp[:, 1])      # ignore where the gaps fell
+        tgt = torch.tensor([C2I[c] for w in cands for c in w])
+        lens = torch.tensor([len(w) for w in cands])
+        cost = F.ctc_loss(lp[:, None].expand(-1, len(cands), -1), tgt, torch.full((len(cands),), len(lp)),
+                          lens, reduction="none", zero_infinity=False)
+        prior = torch.tensor([self.LISTED * (c in self.set or c in self.recent) + 2.0 * (c in self.recent)
+                              for c in cands])
+        p = (prior - cost).softmax(0)
+        i = int(p.argmax())
+        return cands[i], float(p[i]), cands[i] in self.set or cands[i] in self.recent
+
+
+NUMERIC = [0, 1] + [C2I[c] for c in "0123456789TNA"]
+
+
+def refine(cs, track, book, numbers):
+    """Tokens [(text, confidence)] for one burst, re-reading calls and numbers."""
+    toks, w = [], []                             # each: text, conf, start, end
+    prev_end = cs[0][1] - 1.3
+    for c, t, p in cs + [(" ", cs[-1][1] + .4, 1.0)]:
+        if c != " ":
+            w.append((c, p))
+        else:
+            if w:
+                toks.append(["".join(x[0] for x in w), min(x[1] for x in w), prev_end, t])
+            prev_end, w = t, []
+    if not track or "lp" not in track:
+        return [(t[0], t[1]) for t in toks]
+    a, lp = track["lp"]
+
+    def piece(t0, t1):
+        i, j = max(0, int((t0 - a) / FRAME_S)), int((t1 - a) / FRAME_S) + 1
+        return lp[i:j] if t0 - a > -.5 and j - i >= 6 else None
+
+    split = []
+    for text, conf, t0, t1 in toks:              # 5NN01 with no gap heard
+        m = re.fullmatch(r"(5NN|599)([0-9TNA]{1,4})", text)
+        split += [[m.group(1), conf, t0, t0], [m.group(2), conf, t0, t0]] if m else [[text, conf, t0, t1]]
+    toks = split
+
+    def plain(t):
+        return t in ENDERS or t in WORDS or re.fullmatch(r"5NN|599|[0-9TNA]{1,4}", t)
+    out, i, after_report = [], 0, False
+    while i < len(toks):
+        text, conf, t0, t1 = toks[i]
+        if len(text) == 3 and conf < .9 and edit_distance(text, "5NN") == 1 and not CALL.fullmatch(text):
+            text = "5NN"
+        m = re.fullmatch(r"[^N]{0,2}N{1,2}([0-9T]{2,4})", text)
+        if m and numbers and conf < .9 and not after_report:         # "nN03" is a clipped 5NN 03
+            out.append(("5NN", conf))
+            text, after_report = m.group(1), False
+        if after_report and numbers and text not in ENDERS and not (CALL.fullmatch(text) and conf > .9):
+            x = piece(t0 + .1, t1)               # clear of the last N of 5NN
+            if x is not None:
+                y = torch.full_like(x, -30.0)
+                y[:, NUMERIC] = x[:, NUMERIC]
+                got = [c for c in ctc_chars(y.log_softmax(-1)) if c[0] != " "]
+                if got:
+                    text, conf = "".join(c[0] for c in got), min(c[2] for c in got)
+        elif book and not after_report and not plain(text) and len(text) >= 3:
+            best = None
+            if i + 1 < len(toks) and not plain(toks[i + 1][0]) and 4 <= len(text + toks[i + 1][0]) <= 8 \
+                    and not (text in book.set and conf > .9):
+                x = piece(t0, toks[i + 1][3])
+                if x is not None:                # a call broken in two by static
+                    got, p, listed = book.read(x, text + toks[i + 1][0])
+                    if listed and p > .8:
+                        best, i = (got, p), i + 1
+            if best is None and (re.search(r"[0-9]", text) or conf < .9):
+                x = piece(t0, t1)
+                if x is not None:
+                    got, p, listed = book.read(x, text)
+                    if listed:
+                        best = (got, p)
+                    elif got == text:
+                        best = (text, min(conf, p))
+            if best:
+                text, conf = best
+        after_report = text in ("5NN", "599") or (after_report and bool(re.search(r"[0-9]", text)))
+        out.append((text, conf))
+        i += 1
+    return out
+
+
+class N1MM:
+    """Listens to N1MM Logger+ broadcasts: frequency, the call in the entry window, and
+    logged contacts. It only receives; nothing is sent to N1MM or the radio."""
+    def __init__(self, port=12060):
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            self.sock.bind(("", port))
+        except OSError as e:
+            sys.exit(f"Cannot listen on UDP port {port} ({e}). Close the other program using it, or give "
+                     "N1MM a second address such as 127.0.0.1:12061 and use --n1mm-port 12061.")
+        self.sock.setblocking(False)
+        self.freq, self.seen = 0.0, False
+
+    def poll(self):
+        """Returns events: ("freq", MHz), ("lookup", call), ("logged", call, band)."""
+        ev = []
+        while True:
+            try:
+                data = self.sock.recvfrom(65535)[0].decode("utf-8", "replace")
+            except (BlockingIOError, ConnectionResetError):
+                return ev
+            tag = re.search(r"<(RadioInfo|lookupinfo|contactinfo)\b", data, re.I)
+            if not tag:
+                continue
+            self.seen = True
+
+            def field(name):
+                m = re.search(rf"<{name}>([^<]*)</{name}>", data, re.I)
+                return m.group(1).strip() if m else ""
+            kind = tag.group(1).lower()
+            if kind == "radioinfo":
+                act, nr = field("ActiveRadioNr"), field("RadioNr")
+                if field("Freq").isdigit() and (not act or act == nr):
+                    f = int(field("Freq")) / 1e5            # N1MM counts in tens of hertz
+                    if abs(f - self.freq) > 5e-5:
+                        self.freq = f
+                        ev.append(("freq", f))
+            elif field("call"):
+                call = field("call").upper()
+                ev.append(("lookup", call) if kind == "lookupinfo" else ("logged", call, band_of(self.freq)))
+
+
+def find_call_list():
+    """MASTER.SCP from an N1MM installation, if there is one."""
+    home = os.path.expanduser("~")
+    for docs in ("Documents", os.path.join("OneDrive", "Documents")):
+        hits = [f for f in glob.glob(os.path.join(home, docs, "N1MM Logger+", "**", "*"), recursive=True)
+                if os.path.basename(f).lower() == "master.scp"]
+        if hits:
+            return max(hits, key=os.path.getmtime)
+    return None
+
+
 class Contest:
     """Follows the exchange. Whoever is addressed by callsign before a report is
     receiving it, which tells your sending apart from theirs."""
-    def __init__(self, mycall, sent="", known=(), worked=()):
+    def __init__(self, mycall, sent="", known=(), worked=(), to_me=False):
+        self.to_me = to_me                       # reports with no clear sender are theirs
         self.my, self.sent = mycall.upper(), sent
         self.known, self.worked = set(known), set(worked)
         self.serial = 1 if sent.lower() == "serial" else None
@@ -911,6 +1106,8 @@ class Contest:
                 who = {"them": "me", "me": "them"}.get(self.prev)
                 if who is None:
                     who = {"me": "them", "them": "me"}.get(self.last_from)
+                if who is None and self.to_me:
+                    who = "them"
                 self.prev = "report"
                 if not self.call or not who:
                     continue
@@ -939,24 +1136,18 @@ class Overs:
 
     def add(self, chars, frontier):
         for c, t, p, f in chars:
-            self.open.setdefault(f, []).append((c, t, p))
+            if c != " " or f in self.open:
+                self.open.setdefault(f, []).append((c, t, p))
         done = []
         for f, cs in list(self.open.items()):
             ts = [t for _, t, _ in cs]
-            step = np.median(np.diff(ts)) if len(ts) > 3 else .5
-            if frontier - ts[-1] > min(max(2.6 * step, .8), 2.0):
+            # Dot length from the letter timing; the longest letter plus a word gap is 26 dots.
+            real = [(c, t) for c, t, _ in cs if c != " "]
+            dits = [(t - u) / (DITS[c] + 3) for (_, u), (c, t) in zip(real, real[1:])]
+            wait = 27 * float(np.median(dits)) + .1 if len(dits) > 1 else 1.5
+            if frontier - ts[-1] > min(max(wait, .9), 2.2):
                 done.append((ts[-1], f, self.open.pop(f)))
-        return [(f, self.tokens(cs), show(cs).strip()) for _, f, cs in sorted(done)]
-
-    @staticmethod
-    def tokens(cs):
-        out, w, ps = [], "", []
-        for c, _, p in cs + [(" ", 0, 0)]:
-            if c != " ":
-                w += c; ps.append(p)
-            elif w:
-                out.append((w, min(ps))); w, ps = "", []
-        return out
+        return [(f, cs, show(cs).strip()) for _, f, cs in sorted(done, key=lambda d: d[0]) if cs]
 
 
 class ContestLog:
@@ -1012,19 +1203,42 @@ def audio_source(a, what):
 def cmd_contest(a):
     if not CALL.fullmatch(a.call.upper()):
         sys.exit(f"'{a.call}' does not look like a callsign.")
-    known = ()
-    if a.calls:
-        with open(a.calls, encoding="utf-8", errors="ignore") as f:
+    known, path = (), a.calls or find_call_list()
+    if path:
+        with open(path, encoding="utf-8", errors="ignore") as f:
             known = {l.strip().upper() for l in f if l.strip() and l[0] != "#"}
-    log = ContestLog(a.log, a.call)
-    c = Contest(a.call, a.sent, known, log.worked)
-    if c.serial:
+    book = CallBook(known) if known else None
+    print(f"Call list: {len(book.calls)} stations from {path}" if book else
+          "No call list found. Accuracy on weak callsigns is much better with one: use --calls MASTER.SCP")
+    log = None if a.n1mm else ContestLog(a.log, a.call)      # N1MM keeps the log itself
+    c = Contest(a.call, a.sent, known, log.worked if log else (), to_me=a.n1mm)
+    if book:
+        book.recent[a.call.upper()] = 1
+    radio = N1MM(a.n1mm_port) if a.n1mm else None
+    if c.serial and log:
         c.serial = len(log.rows) + 1
         print(f"Your next number: {c.serial:03d}")
     link = RigLink(a.rig) if a.rig else None
-    total = len(log.rows)
+    total = len(log.rows) if log else 0
     d, overs = MultiDecoder(load_model(a.model), None, a.low, a.high, a.delay), Overs()
     mhz = 0.0
+
+    def watch():
+        """Follow N1MM: a retune clears the old station, a typed call becomes the one we expect."""
+        for e in radio.poll():
+            if e[0] == "freq":
+                print(f"--- {e[1]:.4f} MHz")
+                d.reset()
+                d.tracks, overs.open = [], {}
+                c.reset(None)
+            elif e[0] == "lookup" and CALL.fullmatch(e[1]):
+                if book:
+                    book.recent[e[1]] = 1
+                if c.call != e[1]:
+                    c.reset(e[1], 1.0)
+            elif e[0] == "logged":
+                c.worked.add((e[1], e[2]))
+                c.reset(None)
 
     def report(events, mhz):
         nonlocal total
@@ -1033,7 +1247,7 @@ def cmd_contest(a):
                 print(f"      >>> {e[1]}  ({e[2]:.0%})" + ("  WORKED BEFORE" if e[3] else "") + e[4])
             elif e[0] == "exchange":
                 print(f"      >>> {e[1]} sent you: 599 {e[2] or '(exchange missed)'}  ({e[3]:.0%})")
-            else:
+            elif log:
                 log.add(*e[1:], band_of(mhz) or a.band, mhz)
                 total += 1
                 print(f"      *** LOGGED {total}: {e[1]}  sent {e[2]}  received {e[3] or '?'}"
@@ -1046,18 +1260,68 @@ def cmd_contest(a):
         source = audio_source(a, "Contest mode, listening to")
     try:
         for x in source:
+            if radio:
+                watch()
+                mhz = radio.freq
             heard = overs.add(d.feed(x), d.done)
-            for f, toks, text in heard:
+            for f, cs, text in heard:
                 if len(text) < 2 and not c.pending:
                     continue
-                print(f"{time.strftime('%H:%M:%S')} {f:5.0f} Hz  {text}", flush=True)
-                mhz = link.mhz() if link else 0.0
+                track = next((k for k in d.tracks if k["f"] == f), None)
+                toks = refine(cs, track, book, a.numbers)
+                best = " ".join(t if p >= .7 else t.lower() for t, p in toks)
+                changed = clean(best).replace(" ", "") != clean(text).replace(" ", "")
+                print(f"{time.strftime('%H:%M:%S')} {f:5.0f} Hz  {best}"
+                      + (f"      (heard: {text})" if changed else ""), flush=True)
+                mhz = link.mhz() if link else radio.freq if radio else 0.0
                 report(c.over(toks, d.done, band_of(mhz) or a.band, f), mhz)
             report(c.settle(d.done), mhz)
     except KeyboardInterrupt:
         pass
     report(c.settle(d.done, True), mhz)
-    print(f"\n{total} contacts in {log.csv} and {log.adi}")
+    if log:
+        print(f"\n{total} contacts in {log.csv} and {log.adi}")
+
+
+def cmd_eartest(a):
+    """Same weak signals for you and for the decoder. Scores both."""
+    rng = np.random.default_rng(a.seed)
+    sd = get_sounddevice()
+    d_model = load_model(a.model)
+    L, D = "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "0123456789"
+    levels = [float(v) for v in a.snr.split(",")]
+    res = {v: [0, 0, 0] for v in levels}
+    print(f"{a.count} signals at {a.wpm:g} WPM. Listen, type what you hear, press Enter. "
+          "Type ? to hear one again (once).\n")
+    pick = lambda s, k: "".join(s[i] for i in rng.integers(len(s), size=k))
+    dev = int(a.device) if a.device and a.device.isdigit() else a.device
+    for n in range(a.count):
+        snr = levels[n % len(levels)]
+        if a.groups:
+            text = pick(L, 5) + " " + pick(L, 5)
+        else:
+            text = f"{pick('KNWGF', 1)}{pick(D, 1)}{pick(L, 3)} 5NN {rng.integers(1, 100):02d}"
+        x = simulate_audio(text, snr, a.wpm, a.tone or 600, int(rng.integers(1 << 30)))
+        x = sps.sosfilt(sps.butter(4, [350, 850], "band", fs=AUDIO_FS, output="sos"), x)
+        x = (x / np.abs(x).max() * .5).astype(np.float32)
+        for again in (True, False):
+            sd.play(x, AUDIO_FS, device=dev)
+            sd.wait()
+            you = input(f"{n + 1:2d}. you heard: ")
+            if you.strip() != "?" or not again:
+                break
+        ai = "".join(c[0] for c in Decoder(d_model, a.tone, a.low, a.high).feed(x, final=True))
+        key = text.replace(" ", "")
+        flat = lambda t: clean(t).replace(" ", "")
+        r = res[snr]
+        r[0] += len(key)
+        r[1] += min(len(key), edit_distance(flat(you), key))
+        r[2] += min(len(key), edit_distance(flat(ai), key))
+        print(f"    sent {text}   decoder {ai.strip() or '(nothing)'}   ({snr:g} dB)")
+    print("\n   SNR    you   decoder   (share of characters right)")
+    for v, (n, y, m) in res.items():
+        if n:
+            print(f"{v:6g}   {1 - y / n:4.0%}   {1 - m / n:4.0%}")
 
 
 def cmd_listen(a):
@@ -1234,7 +1498,10 @@ def main():
     s.add_argument("--device", help="input number or name from the devices command")
     s.add_argument("--band", default="", help="band for the log when no --rig, such as 20m")
     s.add_argument("--rig", help="rigctld address, only to read the frequency for the log")
-    s.add_argument("--calls", help="callsign list to check against, such as MASTER.SCP")
+    s.add_argument("--calls", help="callsign list, such as MASTER.SCP (found by itself if N1MM is installed)")
+    s.add_argument("--numbers", action="store_true", help="exchanges in this contest are always numbers")
+    s.add_argument("--n1mm", action="store_true", help="follow N1MM Logger+, which does the sending and logging")
+    s.add_argument("--n1mm-port", type=int, default=12060)
     s.add_argument("--log", default="contest_log", help="log name, without extension")
     s.add_argument("--wav", help="practise on a recording instead of live audio")
     s = add("study", cmd_study, True)
@@ -1260,6 +1527,13 @@ def main():
     s.add_argument("--fade", type=float, default=0, help="fading depth in dB, try 4")
     s.add_argument("--qrm", action="store_true", help="add an equally strong station 80 Hz away")
     s.add_argument("--seed", type=int)
+    s = add("eartest", cmd_eartest, True)
+    s.add_argument("--snr", default="-4,-7,-10,-12", help="signal levels to test")
+    s.add_argument("--wpm", type=float, default=22)
+    s.add_argument("--count", type=int, default=20)
+    s.add_argument("--groups", action="store_true", help="random letter groups instead of contest calls")
+    s.add_argument("--device", help="output device for the sound")
+    s.add_argument("--seed", type=int)
     s = add("learn", cmd_learn, True)
     s.add_argument("wav"); s.add_argument("text")
     s.add_argument("--steps", type=int, default=100)
@@ -1272,6 +1546,8 @@ def main():
     s.add_argument("--hidden", type=int, default=144, help="network size for a fresh model; try 256 on a GPU")
     s.add_argument("--seed", type=int)
     a = p.parse_args()
+    if a.fn not in (train, cmd_learn, cmd_study):
+        torch.set_num_threads(max(1, min(4, (os.cpu_count() or 2) // 2)))    # leave room for the logger
     a.fn(a)
 
 
