@@ -10,6 +10,7 @@ Where a date is not certain it is left out. All of 0.1 to 0.13 were made between
   - README.txt rewritten for other users, with every command and option. CHANGELOG.txt added. Both now come with every version.
   - --version shows which version you have. The gpu command shows it too.
   - --radio "NAME" notes your radio in the recordings. Before, every recording said Yaesu FTDX10.
+  - The README says how to send recordings, by GitHub or by email.
   - No change to the decoder or the network.
 
 0.18   31 December 2026

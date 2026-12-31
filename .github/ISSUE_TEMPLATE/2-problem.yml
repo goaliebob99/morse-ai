@@ -1,0 +1,20 @@
+name: Report a problem or suggest something
+description: Something does not work, or could work better
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, or what would you like?
+      description: Paste any message you saw. Attach errors.txt if there is one.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Program version
+      description: "From: python morse_ai.py --version"
+  - type: input
+    id: pc
+    attributes:
+      label: Windows or Linux, graphics card, and radio
+      placeholder: Windows 11, RTX 3060, Icom IC-7300

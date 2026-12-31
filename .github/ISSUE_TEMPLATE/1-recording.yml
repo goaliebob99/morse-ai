@@ -1,0 +1,64 @@
+name: Send a recording
+description: Share recordings from your radio so the decoder can be tested and improved
+title: "Recording: "
+labels: ["recording"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you! Recordings from other radios, antennas and fists are the best way to improve this program.
+
+        **Everything here is public**, including the audio, the `.json` files and your callsign. To send it privately, email **k9sat@arrl.net** instead.
+        Section 8 of the README shows how to make the zip.
+  - type: textarea
+    id: files
+    attributes:
+      label: Your zip file
+      description: "Drag the zip into this box and wait for the upload to finish. GitHub's limit is 25 MB, about 15 minutes of recording. For more, paste a Google Drive or Dropbox link. Please include both the .flac and .json files."
+    validations:
+      required: true
+  - type: textarea
+    id: sent
+    attributes:
+      label: What was really sent, if you know
+      description: "The most useful thing of all, even one line. Give the time, the frequency, what was sent and what the program showed."
+      placeholder: "0312Z, 7.031, K5OT sent TEST K5OT, it showed TEST K5O"
+  - type: input
+    id: radio
+    attributes:
+      label: Radio
+      placeholder: Icom IC-7300
+    validations:
+      required: true
+  - type: input
+    id: audio
+    attributes:
+      label: How the audio reaches the PC
+      placeholder: USB cable from the radio
+  - type: input
+    id: settings
+    attributes:
+      label: Receive filter width, and was noise reduction on?
+      placeholder: 500 Hz, noise reduction off
+  - type: input
+    id: activity
+    attributes:
+      label: Band, and contest or kind of operating
+      placeholder: 40 m, CWT
+  - type: input
+    id: call
+    attributes:
+      label: Your callsign (optional, will be public)
+  - type: input
+    id: version
+    attributes:
+      label: Program version
+      description: "From: python morse_ai.py --version"
+      placeholder: "0.19"
+  - type: checkboxes
+    id: ok
+    attributes:
+      label: Permission
+      options:
+        - label: I made these recordings. They may be used to test and train Morse AI, and short pieces may be included with it.
+          required: true

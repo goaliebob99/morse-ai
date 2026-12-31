@@ -50,6 +50,9 @@ Contents:
 2. INSTALLING
 =============
 
+Download the zip from https://github.com/goaliebob99/morse-ai/releases . The code on the main page
+does not include the network, and cannot decode without it.
+
 1. Install Python from python.org. Tick Add Python to PATH in the installer.
 2. Make a folder, such as C:\morse. Unzip the program so that morse_ai.py is directly inside it.
    (The zip holds a folder called morse_ai; it is what is inside that folder that belongs in
@@ -225,6 +228,10 @@ Steps
 1. Stop the program with Ctrl+C, so the last file is finished.
 2. Zip what you want to send, in PowerShell.
 
+   The last 15 minutes, which is small enough for GitHub and most email:
+
+       Get-ChildItem C:\morse\archive\* -Include *.flac,*.wav,*.json | Where-Object LastWriteTime -gt (Get-Date).AddMinutes(-15) | Compress-Archive -DestinationPath C:\morse\recordings.zip -Force
+
    Everything from the last 2 hours:
 
        Get-ChildItem C:\morse\archive\* -Include *.flac,*.wav,*.json | Where-Object LastWriteTime -gt (Get-Date).AddHours(-2) | Compress-Archive -DestinationPath C:\morse\recordings.zip -Force
@@ -238,7 +245,13 @@ Steps
        Compress-Archive C:\morse\archive\20261231_03* C:\morse\recordings.zip -Force
 
 3. Add C:\morse\errors.txt if there is one.
-4. Send the zip to whoever gave you the program, with a note giving:
+4. Send it one of these ways:
+   - GitHub: open https://github.com/goaliebob99/morse-ai/issues/new/choose and pick Send a
+     recording. You need a free GitHub account. The limit is 25 MB, and everything you post there is
+     public.
+   - Email: k9sat@arrl.net. Many mail services refuse anything over about 20 MB.
+   - Larger files: put the zip on Google Drive, Dropbox or similar, and send the link either way.
+5. Include a note giving:
    - radio model, filter width, and whether noise reduction was on
    - how the audio reaches the PC
    - your callsign, the band, and the contest or kind of operating
@@ -246,8 +259,11 @@ Steps
    - what was really sent, if you know. This is the most useful thing of all. Even one line helps:
      0312Z, 7.031, K5OT sent TEST K5OT, it showed TEST K5O
 
-An hour is roughly 60 to 130 MB as .flac. For a problem, the ten minutes around it are plenty. If a
-zip is too large to send, take one hour at a time.
+An hour is roughly 40 to 130 MB as .flac, depending on the sound card. For a problem, the ten
+minutes around it are plenty.
+
+Recordings are used to test and improve the decoder. Short pieces may be included with the program
+as part of its test, so send only what you are happy to share.
 
 Always send the .flac and .json files together. Do not convert the audio to MP3, which throws away
 the weak detail that matters.
