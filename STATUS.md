@@ -201,6 +201,39 @@ Also in version 16: the first letters of a new signal are no longer lost at 1 s 
 
 On the PC, `python morse_ai.py models` is the authority.
 
+## Planned for 0.20: repairing doubtful words from their sense (not built yet)
+
+For bulletins and conversations. On by default in `listen`, never in `contest`. Asked for by K9SAT, 31 Dec 2026.
+
+Evidence, m19 on ARLP052: 75% of wrong letters had a confidence below 0.9, against 5% of right ones.
+
+1. A clearly heard word is never changed, whether or not it is a known word.
+2. CW shorthand counts as words: ES, UR, RST, FB, OM, ANT, WX, HW, CPY, TNX, FER, 73, Q-signals and a few hundred more.
+3. An unknown word with a doubtful letter may be repaired only if the result is a known word or shorthand AND the audio fits it nearly as well.
+4. Two good answers: leave it as heard, marked doubtful.
+5. An odd word that is sent again is that operator's own; accept it for the rest of the contact.
+6. Never change callsigns, reports, numbers, grids, names or places.
+7. Join words split by a wrong space (39 in the bulletin) by the same tests.
+8. Show the repaired text with changed words marked and the original at hand. Logs and recordings keep what was heard. A switch turns it off.
+
+Ship only if it repairs far more than it breaks, on ARLP052 and on hand-sent contacts full of shorthand.
+
+## Third real test: W1AW bulletin ARLP052 (40 m, 31 Dec 2026, 22:02 to 22:26 UTC)
+
+First long plain text with a published answer key: 1832 letters and figures, 18 WPM, steady hand, deep slow fading. Lines at 658 Hz only.
+
+| Network | Right | How |
+|---|---|---|
+| m19 | 96.2% | live copy on the PC, 2 s look-ahead |
+| m17 | 95.7% | read here at a fixed pitch, 12 s windows |
+| m11 | 95.1% | same |
+| m14 | 95.0% | same |
+| m4 | 94.5% | same |
+| m1 | 93.6% | same |
+
+Strength of each letter against errors (m17): above 0 dB in 2500 Hz 98.8% right, below -10 dB 91.1%. A fifth of the letters were below -10 dB and
+held nearly half the errors. Most errors are single letters inside ordinary words. Next: use the sense of the words, as a listener does.
+
 ## Log
 
 - 31 Dec 2026, v0.19: new numbering, README.txt and CHANGELOG.txt in every release (`release.py` enforces it), `--version`, `--radio`. To do for sharing: installer, setup screen,
