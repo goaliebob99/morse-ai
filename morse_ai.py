@@ -10,6 +10,7 @@ morse_ai.py - neural-network Morse (CW) decoder for weak signals.
   python morse_ai.py listen --learn --rig localhost:4532 --scan auto
                                                    tune up and down the ham bands, learning
   python morse_ai.py contest --call K9SAT --n1mm   copy a contest alongside N1MM Logger+
+  python morse_ai.py contests                      exchanges it understands: contests, POTA, clubs
   python morse_ai.py listen --window               watch letters appear on a live waterfall
                                                    (works with contest too)
   python morse_ai.py eartest                       your ears against the decoder, scored
@@ -365,7 +366,7 @@ class HarshData(torch.utils.data.IterableDataset):
     def __iter__(self):
         w = torch.utils.data.get_worker_info()
         rng = np.random.default_rng([self.seed, w.id if w else 0])
-        ear, checked = Learner(None, "", self.folder), time.time()
+        ear, checked = Learner(None, "", self.folder, newest=1500), time.time()
         ear.clips, ear.tests = [], []            # helpers only need the static
         while True:
             if time.time() - checked > 900:      # pick up what the radio has heard since
@@ -906,10 +907,12 @@ class Learner:
     noise, some of it recorded from your own band, and the network practises reading
     it. A new version is used only if it does better on clips held back for testing
     without getting worse on simulated signals."""
-    NEED, KEEP_MAX, NOISE_MAX = 8, 5000, 1000
+    NEED, KEEP_MAX, NOISE_MAX = 8, 9000, 1000
+    FILES, SAME = 10000, 25     # most clip files kept on disk (about 250 MB), and most with the same text
     IDLE = 60           # seconds without CW before all training stops
 
-    def __init__(self, model, path, folder, log=print, train=True):
+    def __init__(self, model, path, folder, log=print, train=True, newest=None):
+        self.texts, self.newest, self.saved = {}, newest or self.FILES + 1000, 0
         self.names, self.train, self.last_cw, self.told_file = set(), train, 0.0, 0.0
         self.model, self.path, self.folder, self.log = model, path, folder, log
         self.lock = threading.Lock()
@@ -923,7 +926,7 @@ class Learner:
     def refresh(self):
         """Read clips saved since last time, by this or another copy of the program."""
         got = 0
-        for f in sorted(glob.glob(os.path.join(self.folder, "*.npz")))[-self.KEEP_MAX - self.NOISE_MAX:]:
+        for f in sorted(glob.glob(os.path.join(self.folder, "*.npz")))[-self.newest:]:
             name = os.path.basename(f)
             if name in self.names:
                 continue
@@ -938,6 +941,7 @@ class Learner:
     def _file(self, x, text, name):
         with self.lock:
             self.names.add(name)
+            self.texts[name] = text
             if not text:
                 if tonal(x):                     # a weak signal is in there: it must not be used as static
                     return
@@ -975,6 +979,35 @@ class Learner:
         with open(path + ".tmp", "wb") as f:
             np.savez(f, x=x.astype(np.complex64), text=text)
         os.replace(path + ".tmp", path)
+        self.saved += 1
+        if self.saved % 100 == 0:
+            self.tidy()
+
+    def tidy(self):
+        """Keep the folder to a fixed size. Repeats go first, since the fiftieth copy of the same CQ
+        teaches nothing, then the oldest. Only clip files made by this program are ever deleted."""
+        files = sorted(f for f in os.listdir(self.folder) if re.fullmatch(r"\d{16,}\.npz", f))
+        extra = len(files) - self.FILES
+        if extra <= 0:
+            return 0
+        extra += 200                             # make some room, so this is not needed every time
+        count, drop = {}, []
+        for f in reversed(files):                # newest first
+            text = self.texts.get(f)
+            if text is not None:
+                count[text] = count.get(text, 0) + 1
+                if count[text] > (self.SAME if text else self.NOISE_MAX):
+                    drop.append(f)
+        drop = drop[::-1][:extra]
+        gone = set(drop)
+        drop += [f for f in files if f not in gone][:extra - len(drop)]
+        for f in drop:
+            try:
+                os.remove(os.path.join(self.folder, f))
+            except OSError:
+                pass                             # being read by training: next time
+        self.log(f"[tidied the practice clips: removed {len(drop)} repeats and old ones, {len(files) - len(drop)} kept]")
+        return len(drop)
 
     def active(self):
         return time.time() - self.last_cw < self.IDLE
@@ -1001,7 +1034,14 @@ class Learner:
         return (x + v * math.sqrt(power * BB_FS / 2500 / 10 ** (snr / 10))).astype(np.complex64)
 
     def _batch(self, rng, clips, noise, size):
-        pick = [clips[i] for i in rng.integers(len(clips), size=size)]
+        if getattr(self, "_mix", (None, 0))[:2] != (id(clips), len(clips)):
+            # A station that called CQ two hundred times should not drown out everyone else.
+            count = {}
+            for _, l in clips:
+                count[l] = count.get(l, 0) + 1
+            w = np.array([1 / count[l] ** .7 for _, l in clips])
+            self._mix = (id(clips), len(clips), w / w.sum())
+        pick = [clips[i] for i in rng.choice(len(clips), size=size, p=self._mix[2])]
         return torch.from_numpy(np.stack([self._bury(rng, x, noise) for x, _ in pick])), [l for _, l in pick]
 
     def ready(self):
@@ -1788,6 +1828,460 @@ class Contest:
         return ev
 
 
+# -------------------------------------------------------------------- contest exchanges
+STATES = set("AL AK AZ AR CA CO CT DE FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO MT NE NV NH NJ NM NY NC ND OH OK "
+             "OR PA RI SC SD TN TX UT VT VA WA WV WI WY DC".split())
+PROVINCES = set("AB BC MB NB NL NS NT NU ON PE QC SK YT".split())
+SECTIONS = set("CT EMA ME NH RI VT WMA ENY NLI NNJ NNY SNJ WNY DE EPA MDC WPA AL GA KY NC NFL SC SFL WCF TN VA PR VI AR LA MS "
+               "NM NTX OK STX WTX EB LAX ORG SB SCV SDG SF SJV SV PAC AZ EWA ID MT NV OR UT WWA WY AK MI OH WV IL IN WI CO "
+               "IA KS MN MO NE ND SD AB BC GH GTA MB NB NL NS ONE ONN ONS PE QC SK TER DX MX".split())
+PREFIXES = set("G GM GW GI F DL I EA CT ON PA LX HB OE OK OM SP HA YO LZ S5 9A YU SV OH SM LA OZ OY TF ES YL LY UA UR EU EI "
+               "JA HL BY BV VK ZL PY LU CE CX YV HK OA HC XE KH6 KL7 KP4 KP2 VE ZS 4X VU YB DU HS 9V EA8 CT3 TI HP CO V3 J3".split())
+FLUFF = {"TU", "TNX", "TKS", "R", "RR", "UR", "GM", "GA", "GE", "GN", "HNY", "HI", "DE", "BK", "K", "KN", "NR", "ES", "EE", "E", "73", "72",
+         "GL", "FB", "QSL", "CFM", "RST", "IS", "OP", "FER", "THE", "QRL?", "QRZ?", "AGN", "AGN?", "?", "PSE", "HW?", "OM", "=", "."}
+
+# name: (title, exchange, words that follow CQ). Pieces: rst nr cqz itu spc st sec name mbr pwr fd prec check age
+# grid cty code; "a|b" is either, "?" at the end means it may be missing.
+CONTESTS = {
+    # every week
+    "cwt": ("CWops Test (CWT)", "name mbr|spc", "CWT"),
+    "sst": ("K1USN Slow Speed Test (SST)", "name spc", "SST"),
+    "mst": ("ICWC Medium Speed Test (MST)", "name nr", "MST"),
+    "ncccsprint": ("NCCC Sprint", "nr name spc", "NS"),
+    # portable, events and clubs
+    "pota": ("Parks on the Air", "rst spc?", "POTA"),
+    "sota": ("Summits on the Air", "rst spc?", "SOTA"),
+    "w1aw250": ("ARRL America 250, W1AW portable", "rst spc?", "250 WAS250"),
+    "skcc": ("SKCC Sprints and Weekend Sprintathon", "rst spc name mbr", "SKCC WES SKS"),
+    "fists": ("FISTS Sprints", "rst name mbr spc", "FISTS FT"),
+    "naqcc": ("NAQCC Sprint", "rst spc mbr|pwr", "NA NAQCC"),
+    "qrparci": ("QRP ARCI contests", "rst spc mbr|pwr", "QRP"),
+    "spartan": ("ARS Spartan Sprint", "rst spc pwr", "SP"),
+    "4sqrp": ("4 States QRP Second Sunday Sprint", "rst spc mbr|pwr", "SSS"),
+    "foxhunt": ("QRP Fox Hunt", "rst spc name pwr", "FOX"),
+    "bacon": ("Run or Walk for the Bacon", "rst spc name? mbr|pwr", "FP"),
+    "foc": ("FOC contests", "rst name? mbr?", "FOC"),
+    "awa": ("Antique Wireless events", "rst name spc? code?", "AWA"),
+    # ARRL and North America
+    "arrldx": ("ARRL International DX (USA hears power)", "rst spc|pwr", ""),
+    "arrl160": ("ARRL 160 Meter", "rst sec?", ""),
+    "arrl10": ("ARRL 10 Meter", "rst spc|nr", ""),
+    "sweepstakes": ("ARRL Sweepstakes", "nr prec check sec", "SS"),
+    "fieldday": ("ARRL Field Day", "fd sec", "FD"),
+    "wfd": ("Winter Field Day", "fd sec", "WFD"),
+    "rookie": ("ARRL Rookie Roundup", "name check spc", "RR"),
+    "iaru": ("IARU HF Championship", "rst itu|code", "IARU"),
+    "naqp": ("North American QSO Party", "name spc?", "NA NAQP"),
+    "nasprint": ("North American Sprint", "nr name spc", "NA"),
+    "rac": ("RAC Canada Day and Winter", "rst spc|nr", "RAC"),
+    "stewperry": ("Stew Perry Topband", "grid", "SP"),
+    "10-10": ("10-10 International", "name mbr spc", ""),
+    "classic": ("Classic Exchange", "name rst spc", "CX"),
+    # CQ magazine
+    "cqww": ("CQ World Wide DX", "rst cqz", "WW"),
+    "wpx": ("CQ WPX", "rst nr", "WPX"),
+    "cq160": ("CQ World Wide 160 Meter", "rst st|cqz", ""),
+    # rest of the world
+    "allasian": ("All Asian DX", "rst age", "AA"),
+    "jidx": ("JIDX", "rst nr", "JIDX"),
+    "aadx": ("Oceania DX", "rst nr", "OC"),
+    "wae": ("Worked All Europe", "rst nr", "WAE"),
+    "wag": ("Worked All Germany", "rst code|nr", "WAG"),
+    "russiandx": ("Russian DX", "rst code|nr", "RDX"),
+    "helvetia": ("Helvetia", "rst nr code?", "HB"),
+    "ref": ("REF (France)", "rst nr", "REF"),
+    "uba": ("UBA (Belgium)", "rst nr code?", "UBA"),
+    "ari": ("ARI International DX (Italy)", "rst code|nr", "ARI"),
+    "kingofspain": ("King of Spain", "rst code|nr", "EA"),
+    "okom": ("OK/OM DX", "rst code|nr", "OK"),
+    "spdx": ("SP DX (Poland)", "rst code|nr", "SP"),
+    "yodx": ("YO DX (Romania)", "rst code|nr", "YO"),
+    "ukrainian": ("Ukrainian DX", "rst code|nr", "U"),
+    "lzdx": ("LZ DX (Bulgaria)", "rst code|itu", "LZ"),
+    "sac": ("Scandinavian Activity", "rst nr", "SAC"),
+    "hadx": ("Hungarian DX", "rst nr code?", "HA"),
+    "eudx": ("European Union DX", "rst code|itu", "EU"),
+    "undx": ("UN DX (Kazakhstan)", "rst code|nr", "UN"),
+    "cqm": ("CQ-M", "rst nr", "M"),
+    "beru": ("RSGB Commonwealth", "rst nr", "BERU"),
+    "rsgb": ("RSGB club, AFS and field day events", "rst nr", ""),
+    "iota": ("RSGB IOTA", "rst nr code?", "IOTA"),
+    "marconi": ("Marconi Memorial", "rst nr", ""),
+    "hsc": ("High Speed Club", "rst mbr", "HSC"),
+    "agcw": ("AGCW QRP and Straight Key parties", "rst nr code name? age?", "HTP AGCW"),
+    "sa10": ("South America 10 Meter", "rst cqz", "SA"),
+    # most of the 50 or so state QSO parties, New England, 7QP, Canadian Prairies
+    "qsoparty": ("State QSO parties, 7QP, New England", "rst cty|spc", "QP"),
+    "qsoparty-serial": ("QSO parties with numbers (CA, PA, VA)", "nr cty|spc", ""),
+    "qsoparty-name": ("QSO parties with names (CO, MN)", "name cty|spc", ""),
+    "rst-serial": ("Anything with report and serial number", "rst nr", ""),
+    "ragchew": ("Ordinary conversation", "rst?", ""),
+}
+
+
+def digits(tok, a_is_one=True):
+    """A number, with cut letters undone: 3TN6 -> 3096, A47 -> 147. None if it is not one."""
+    if not re.fullmatch(r"[0-9TNOA]{1,5}", tok) or not (re.search(r"[0-9]", tok) or tok in ("TT", "NN", "TN", "NT", "TA", "AT")):
+        return None
+    return tok.translate(str.maketrans("TNOA", "0901"))
+
+
+def fits(kind, t):
+    """The value of token t read as this piece of an exchange, or None."""
+    n = digits(t)
+    v = int(n) if n else None
+    if kind == "rst":
+        return "599" if re.fullmatch(r"5NN|599|5N9|59N", t) else t.replace("N", "9") if re.fullmatch(r"[2-5][1-9N][1-9N]", t) else None
+    if kind == "nr":
+        return n if n and len(n) <= 4 else None
+    if kind == "cqz":
+        return f"{v:02d}" if v and v <= 40 and len(n) <= 2 else None
+    if kind == "itu":
+        return f"{v:02d}" if v and v <= 90 and len(n) <= 2 else None
+    if kind in ("check", "age"):
+        return n if n and len(n) == 2 else None
+    if kind == "st":
+        return t if t in STATES or t in PROVINCES else None
+    if kind == "spc":
+        return t if t in STATES or t in PROVINCES or t in PREFIXES or t == "DX" else None
+    if kind == "sec":
+        return t if t in SECTIONS else None
+    if kind == "name":
+        return t if re.fullmatch(r"[A-Z]{2,10}", t) and t not in FLUFF and t not in ENDERS else None
+    if kind == "mbr":
+        return n if n else t if t in ("CWA", "NM", "NONE") or re.fullmatch(r"[0-9]{1,5}[CTS]", t) else None
+    if kind == "pwr":
+        return t if re.fullmatch(r"[0-9TNA]{1,4}W?|KW|K|[0-9]*MW", t) else None
+    if kind == "fd":
+        return t if re.fullmatch(r"[0-9]{1,2}[A-FHIMO]", t) else None
+    if kind == "prec":
+        return t if t in ("Q", "A", "B", "U", "M", "S") else None
+    if kind == "grid":
+        return t if re.fullmatch(r"[A-R]{2}[0-9TN]{2}([A-X]{2})?", t) else None
+    if kind == "cty":
+        return t if re.fullmatch(r"[A-Z]{3,5}", t) and t not in FLUFF and t not in ENDERS else None
+    if kind == "code":
+        return t if re.fullmatch(r"[A-Z0-9]{1,6}", t) and t not in FLUFF else None
+    return None
+
+
+class Format:
+    def __init__(self, key):
+        self.key = key
+        self.title, self.spec, self.tags = CONTESTS[key]
+        self.parts = [(p.rstrip("?").split("|"), p.endswith("?")) for p in self.spec.split()]
+        self.need = sum(not o for _, o in self.parts)
+
+    def take(self, toks):
+        """Read one exchange from the front of toks [(text, conf)]. Returns (fields, conf, missing, used)."""
+        left, got, conf, missing, used = list(range(len(toks))), [], 1.0, [], set()
+        for kinds, optional in self.parts:
+            hit = None
+            for i in left[:6]:
+                for k in kinds:
+                    v = fits(k, toks[i][0])
+                    # a state is not a name when a state is still to come; a name beats a two-letter state
+                    if v is not None and k == "name" and len(v) == 2 and any(len(toks[j][0]) > 2 and fits("name", toks[j][0])
+                                                                            for j in left[:3]):
+                        v = None
+                    if v is not None:
+                        hit = (i, k, v)
+                        break
+                if hit:
+                    break
+            if hit:
+                left.remove(hit[0]); used.add(hit[0])
+                got.append((hit[1], hit[2]))
+                conf = min(conf, toks[hit[0]][1])
+                while left and toks[left[0]][0] == toks[hit[0]][0]:      # sent twice: "MD MD"
+                    used.add(left.pop(0))
+            elif not optional and (kinds != ["rst"] or len(self.parts) == 1):    # a missed 5NN hardly matters
+                missing.append(kinds[0])
+        return got, conf, missing, (max(used) + 1 if used else 0)
+
+
+PIECES = dict(rst="report", nr="number", cqz="zone", itu="zone", spc="state", st="state", sec="section", name="name", mbr="number",
+              pwr="power", fd="class", prec="class letter", check="year", age="age", grid="grid", cty="county", code="code")
+
+
+def show_fields(got):
+    return " ".join(v for k, v in got if k != "rst") or ("599" if got else "")
+
+
+class ContestX(Contest):
+    """Follows any contest in the table, and whoever else is working on the frequency. Someone
+    addressed by callsign is being sent the exchange; the next exchange is their reply."""
+    def __init__(self, mycall, key="auto", sent="", known=(), worked=(), to_me=False, history=None):
+        super().__init__(mycall, sent, known, worked, to_me)
+        self.auto = key == "auto"
+        self.fmt = Format("ragchew" if self.auto else key)
+        self.by_tag = {}
+        for k, (_, _, tags) in CONTESTS.items():
+            for t in tags.split():
+                if len(t) > 2:
+                    self.by_tag.setdefault(t, k)
+        self.runner, self.runner_at, self.partner, self.by_me, self.running = None, -1e9, None, False, False
+        self.seen, self.history, self.heard = {}, history or {}, {}
+        self.advice, self.advised = ("WAIT", "Listening for a callsign.", "wait"), 0.0
+
+    def say(self, now, head, detail, level):
+        self.advice, self.advised = (head, detail, level), now
+
+    def coach(self, now):
+        """What to do next: (headline, detail, wait/go/check). Old advice expires."""
+        if now - self.advised > (25 if self.advice[2] != "wait" else 1e9):
+            self.say(now, "WAIT", "Listening for a callsign.", "wait")
+        return self.advice
+
+    def told(self, call, got, conf):
+        """Compare with what this station sent before, or a call history file."""
+        text = show_fields(got)
+        if not text:
+            return conf, ""
+        past = self.heard.setdefault(call, {})
+        usual = self.history.get(call) or max((t for t in past if past[t] >= 2), key=past.get, default=None)
+        past[text] = past.get(text, 0) + (2 if conf >= .9 else 1)
+        if usual == text:
+            return max(conf, .95), ""
+        if usual:
+            return min(conf, .7), f"usually {usual}"
+        return conf, ""
+
+    def over(self, tokens, now, band="", pitch=0):
+        ev, toks = [], []
+        for t, c in tokens:
+            m = re.fullmatch(r"(.*?)(5NN|599)(.*)", t)
+            if m and not CALL.fullmatch(t) and t not in ("5NN", "599"):
+                toks += [(p, c) for p in m.groups() if p]
+            elif re.fullmatch(r"TU[A-Z0-9/]{3,}", t) and (CALL.fullmatch(t[2:]) and not CALL.fullmatch(t)):
+                toks += [("TU", c), (t[2:], c)]
+            else:
+                toks.append((t, c))
+        words = [t for t, _ in toks]
+        if self.auto:
+            for i, w in enumerate(words):
+                key = self.by_tag.get(w) if "CQ" in words or w in ("POTA", "SOTA", "SKCC") else None
+                if i and words[i - 1] == "CQ":
+                    key = key or {"WW": "cqww", "FD": "fieldday", "SS": "sweepstakes"}.get(w)
+                if not key and w == "TEST" and self.fmt.key == "ragchew":
+                    key = "rst-serial"
+                if (not key and self.fmt.key == "ragchew" and i and words[i - 1] in ("5NN", "599")
+                        and digits(w) is not None and w not in ("5NN", "599", "73", "88")):
+                    key = "rst-serial"       # a report and a number: some contest, even if nobody has sent CQ yet
+                if key and key != self.fmt.key:
+                    self.fmt = Format(key)
+                    ev.append(("contest", self.fmt.title))
+        if now - self.runner_at > 180:
+            self.runner = self.partner = None
+        tags = set(self.fmt.tags.split()) | {"TEST", "CQ", "QRZ", "CWT", "SST", "MST"}
+        ev += self.chat(toks)
+        # cut the burst into: callsign (or none), then what was said after it
+        segs, cq, tu, sender = [[None, 1.0, [], False, False]], False, False, None
+        inside = any(k == "check" for ks, _ in self.fmt.parts for k in ks)      # Sweepstakes: their call is in it
+        grids = any("grid" in ks for ks, _ in self.fmt.parts)
+        for i, (t, c) in enumerate(toks):
+            if t in ("CQ", "QRZ", "TEST"):
+                cq = True
+            elif t in ("TU", "R", "TNX"):
+                tu = True
+            if CALL.fullmatch(t) and not (grids and fits("grid", t)) and digits(t) is None and not (
+                    self.fmt.key in ("fieldday", "wfd") and fits("fd", t)):
+                if t not in (self.runner, self.my) and c < .9:       # a worse copy of a call we already have
+                    t = next((k for k in (self.runner, self.my) if k and edit_distance(t, k) == 1), t)
+                if i and toks[i - 1][0] == "DE" and segs[-1][0] and not cq:
+                    sender = t                   # "KD2HE DE W3MWR ...": W3MWR is talking to KD2HE
+                elif inside and segs[-1][0] and t != segs[-1][0] and len(segs[-1][2]) >= 2:
+                    sender = t
+                elif segs[-1][0] == t:
+                    segs[-1][1] = max(segs[-1][1], c)
+                else:
+                    segs.append([t, c, [], cq, tu])
+                cq = tu = False
+            elif t not in tags and t not in FLUFF:
+                segs[-1][2].append((t, c))
+        for call, conf, rest, after_cq, after_tu in segs:
+            me = call is not None and self.is_me(call, conf)
+            if call and after_cq:
+                self.calling(ev, self.my if me else call, conf, me, now, band)
+                rest = []                        # a CQ carries no exchange
+            got, xc, missing, used = self.fmt.take(rest)
+            real = got and len(missing) == 0 and (self.fmt.need or len(got) > 0) and any(
+                k not in ("code", "cty") or len(got) > 1 for k, _ in got)
+            part = got and not real and (me or len(got) >= 2 or any(k in ("rst", "fd", "sec") for k, _ in got))
+            if call and not after_cq:
+                if sender and sender != self.my and call in (self.my, self.runner, self.partner) and me:
+                    self.runner, self.runner_at = sender, now
+                    if self.call != sender:
+                        self.reset(sender, conf)
+                if sender and not me:            # somebody else's conversation, with both calls given
+                    if sender == self.my:
+                        self.saw_me = now
+                    elif got and not missing:
+                        ev.append(("heard", sender, show_fields(got), xc, ""))
+                        self.partner = call
+                    if sender != self.my:
+                        if call == self.my or not self.running:
+                            self.say(now, "WAIT", f"{sender} is talking to {call}.", "wait")
+                        else:
+                            self.caller(ev, sender, conf, now, band)
+                elif real or part:                 # "KA1ZE STEVE 3096": the runner answering KA1ZE
+                    self.answered(ev, call, conf, me, got, xc, missing, now, band)
+                    more, mc, miss2, _ = self.fmt.take(rest[used:])
+                    if more and not miss2:
+                        self.reply(ev, more, mc, [], now, band)
+                elif me:
+                    self.saw_me = now
+                elif after_tu and (call == self.runner or self.partner):
+                    self.finished(ev, call, now)
+                elif call != self.runner:
+                    self.caller(ev, call, conf, now, band)
+            elif not call and (real or part):
+                self.reply(ev, got, xc, missing, now, band)
+        return ev
+
+    def reset(self, call, conf=0.0):
+        super().reset(call, conf)
+        if call is None and hasattr(self, "fmt"):       # retuned, or logged in N1MM
+            self.runner = self.partner = None
+            self.seen = {}
+            self.advice = ("WAIT", "Listening for a callsign.", "wait")
+
+    def calling(self, ev, call, conf, me, now, band):
+        self.running, self.partner = me, None
+        self.runner, self.runner_at = call, now
+        if me:
+            self.say(now, "YOU ARE CALLING CQ", "Wait for a callsign.", "wait")
+            return
+        self.seen[call] = self.seen.get(call, 0) + 1
+        dupe = (call, band) in self.worked
+        if call != self.call:
+            self.reset(call, conf)
+            ev.append(("call", call, conf, dupe, self.hint(call, conf)))
+        self.conf = max(conf, self.conf, .95 if self.seen[call] >= 3 else 0)
+        if dupe:
+            self.say(now, "ALREADY WORKED", f"{call} is in your log. Find another station.", "wait")
+        elif self.conf >= .9 and self.seen[call] >= 2:
+            self.say(now, "SEND YOUR CALL", f"{call} is calling CQ. Check that N1MM shows {call}, then press F4.", "go")
+        else:
+            self.say(now, "WAIT", f"Probably {call}. Waiting to hear it again to be sure.", "check")
+
+    def caller(self, ev, call, conf, now, band):
+        """A callsign on its own: somebody answering the station that called CQ."""
+        self.partner = call
+        if self.running:
+            self.reset(call, conf)
+            ev.append(("call", call, conf, (call, band) in self.worked, self.hint(call, conf)))
+            if conf >= .9:
+                self.say(now, "ANSWER THEM", f"{call} is calling you. Type {call}, then press F5 and F2.", "go")
+            else:
+                self.say(now, "NOT SURE", f"Someone is calling, maybe {call}. Press F8 to ask again.", "check")
+
+    def answered(self, ev, call, conf, me, got, xc, missing, now, band):
+        """An exchange sent to a named station."""
+        if me:                                   # the station I called is answering me
+            self.saw_me, self.running = now, False
+            self.theirs_now(ev, self.call or self.runner, got, xc, missing, now, band, "press F2 to send yours, then log it")
+            return
+        self.partner, self.by_me = call, self.running
+        if self.running:
+            self.mine = show_fields(got)
+            if call != self.call:
+                self.reset(call, conf); self.mine = show_fields(got)
+                ev.append(("call", call, conf, (call, band) in self.worked, self.hint(call, conf)))
+            self.say(now, "WAIT", f"You answered {call}. Waiting for their exchange.", "wait")
+        else:
+            if self.runner and not missing:
+                xc, note = self.told(self.runner, got, xc)
+                ev.append(("heard", self.runner, show_fields(got), xc, note))
+            who = self.runner or "They"
+            self.say(now, "WAIT", f"{who} answered {call}, not you.", "wait")
+
+    def reply(self, ev, got, xc, missing, now, band):
+        """An exchange with no callsign in front: the reply of whoever was just addressed."""
+        if self.running or (self.to_me and self.call and self.runner in (None, self.my)):
+            self.theirs_now(ev, self.call or self.partner, got, xc, missing, now, band, "press F3 to thank them and log it")
+        elif self.partner and not missing:
+            xc, note = self.told(self.partner, got, xc)
+            ev.append(("heard", self.partner, show_fields(got), xc, note))
+            self.partner = None
+
+    def theirs_now(self, ev, call, got, xc, missing, now, band, then):
+        if not call:
+            return
+        if call != self.call:
+            self.reset(call, .9)
+        if not missing:
+            xc, note = self.told(call, got, xc)
+        else:
+            xc, note = 0.0, ""
+        text = show_fields(got)
+        self.theirs = text
+        ev.append(("exchange", call, text, xc))
+        what = ", ".join(f"{PIECES[k]} {v}" for k, v in got if k != "rst") or "report 599"
+        if missing:
+            self.say(now, "ASK AGAIN", f"Missed their {' and '.join(PIECES[k] for k in missing)}. Press F8.", "check")
+        elif xc < .8:
+            self.say(now, "CHECK IT", f"{call} sent {what}{' (' + note + ')' if note else ''}. Not sure: press F8 to hear it again.", "check")
+        else:
+            self.say(now, "THEY ANSWERED YOU" if not self.running else "GOT IT", f"{call} sent {what}. Type it in, {then}.", "go")
+        if not missing and not self.logged and not self.pending:
+            self.pending = (now, band, xc, 0)
+            self.mine = self.mine or self.sent
+
+    def finished(self, ev, call, now):
+        self.runner, self.runner_at, self.partner = call, now, None
+        self.seen[call] = self.seen.get(call, 0) + 1
+        if self.running or self.advice[2] != "wait":
+            return
+        if self.seen[call] >= 3 and call != self.my and (self.call, self.logged) != (call, True):
+            if self.call != call:
+                self.reset(call, .95)
+            self.say(now, "SEND YOUR CALL", f"{call} is ready for the next caller. Check that N1MM shows {call}, then press F4.", "go")
+        else:
+            self.say(now, "WAIT", f"{call} is ready for the next caller. Waiting to hear the call again to be sure.", "wait")
+
+    def chat(self, toks):
+        """Pick out the facts people give in ordinary conversations."""
+        out, w = [], [t.strip("=.,") for t, _ in toks]
+        ends = {"", "ES", "HW", "HW?", "BK", "K", "KN", "RST", "UR", "NAME", "OP", "QTH", "RIG", "ANT", "WX", "PWR", "TU", "TNX", "MY", "HR", "SO"}
+        for i, t in enumerate(w):
+            if t in ("NAME", "OP", "QTH", "RIG", "ANT", "WX") and i + 1 < len(w):
+                j = i + 1
+                while j < len(w) and w[j] in ("IS", "HR", "HERE", t):
+                    j += 1
+                val = []
+                while j < len(w) and w[j] not in ends and len(val) < (1 if t in ("NAME", "OP") else 3):
+                    val.append(w[j]); j += 1
+                    if toks[j - 1][0][-1:] in "=.,":
+                        break
+                if val and re.search(r"[A-Z]{2}", val[0]) and "?" not in val[0] and val[0] != "5NN":
+                    out.append(("fact", {"OP": "name"}.get(t, t.lower() if t in ("NAME", "RIG", "ANT") else t), " ".join(val)))
+        return out
+
+
+def load_history(path):
+    """An N1MM call history file: a line '!!Order!!,Call,Name,Exch1' names the columns."""
+    out, cols = {}, ["Call", "Name", "Exch1"]
+    with open(path, encoding="utf-8", errors="ignore") as f:
+        for line in f:
+            q = [v.strip() for v in line.strip().split(",")]
+            if q[0].lower().startswith("!!order!!"):
+                cols = [c for c in q[1:]]
+            elif q[0] and q[0][0] not in "#!":
+                d = {c.lower(): v.upper() for c, v in zip(cols, q)}
+                vals = [d.get(c, "") for c in ("name", "exch1", "state", "sect", "cqzone") if d.get(c)]
+                if d.get("call") and vals:
+                    out[d["call"]] = " ".join(vals[:2])
+    return out
+
+
+def cmd_contests(a):
+    print("Give the name on the left to --contest. Without it, the program goes by what follows CQ.\n")
+    for k, (title, spec, _) in CONTESTS.items():
+        print(f"{k:16} {title:46} " + ", ".join("/".join(PIECES[p] for p in q.rstrip('?').split('|')) + (" (sometimes)" if q.endswith('?') else "")
+                                                for q in spec.split()))
+
+
 class Overs:
     """Groups letters into bursts of sending, one group per signal."""
     def __init__(self, longest=None):
@@ -1829,7 +2323,7 @@ class ContestLog:
         now = time.gmtime()
         with open(self.csv, "a", newline="", encoding="utf-8") as f:
             csv.writer(f).writerow([time.strftime("%Y-%m-%d %H:%M:%S", now), band, f"{mhz:.4f}" if mhz else "",
-                                    call, f"599 {sent}".strip(), f"599 {got}".strip(), f"{conf:.0%}",
+                                    call, sent, got, f"{conf:.0%}",
                                     "yes" if dupe else ""])
         q = dict(CALL=call, QSO_DATE=time.strftime("%Y%m%d", now), TIME_ON=time.strftime("%H%M%S", now),
                  MODE="CW", BAND=band, FREQ=f"{mhz:.5f}" if mhz else "", RST_SENT="599", RST_RCVD="599",
@@ -1851,6 +2345,9 @@ header{display:flex;gap:20px;align-items:center;padding:8px 16px;flex-wrap:wrap}
 #bar{width:120px;height:8px;background:var(--line)}#fill{height:100%;width:0;background:var(--call)}
 #fall{position:relative;height:42vh;min-height:220px;border-block:1px solid var(--line)}
 canvas{position:absolute;inset:0;width:100%;height:100%}
+#do{display:flex;gap:18px;align-items:baseline;padding:10px 16px;border-bottom:1px solid var(--line);flex-wrap:wrap}
+#do[hidden]{display:none}#dh{font-size:30px;line-height:1.2}#dd{font-size:20px}
+#do.go{background:#14532d}#do.check{background:#5b3a06}#do.wait #dh{color:var(--dim)}
 main{flex:1;min-height:0;display:grid;grid-template-columns:3fr 2fr}
 main.multi #card{display:none}main.solo{grid-template-columns:1fr}main.solo #right{display:none}
 section{padding:12px 16px;overflow:auto;min-height:0}
@@ -1871,6 +2368,7 @@ main.solo .txt{font-size:26px}
 <header><span id="freq"></span><span id="status">Connecting</span>
 <span id="lev">Audio level <span id="bar"><span id="fill" style="display:block"></span></span><span id="lvtxt"></span></span></header>
 <div id="fall"><canvas id="w"></canvas><canvas id="o"></canvas></div>
+<div id="do" hidden><b id="dh"></b><span id="dd"></span></div>
 <main id="m"><section><h2>Copying now</h2><div id="sigs"></div></section>
 <section id="right"><div id="card"><h2>Station</h2><div id="who">&nbsp;</div><div id="sent"></div><div id="note"></div></div>
 <h2>Finished lines</h2><div id="hist"></div></section></main>
@@ -1916,9 +2414,10 @@ const on={
   $('fill').style.background=clip?'var(--warn)':'';$('lvtxt').textContent=clip?'too loud':none?'no sound':''},
  line(m){hist('',[[m.time,'hz'],[m.hz+' Hz','hz'],[m.text],...(m.heard?[['   heard '+m.heard,'heard']]:[])])},
  call(m){$('who').textContent=m.call;$('sent').textContent='';note(Math.round(m.conf*100)+'% sure'+(m.dupe?', worked before':'')+(m.hint?', '+m.hint:''),m.dupe||m.conf<.9)},
- exchange(m){$('who').textContent=m.call;$('sent').textContent='599 '+(m.got||'?');note(m.got?Math.round(m.conf*100)+'% sure':'exchange missed',!m.got||m.conf<.9)},
+ exchange(m){$('who').textContent=m.call;$('sent').textContent=m.got||'?';note(m.got?Math.round(m.conf*100)+'% sure':'exchange missed',!m.got||m.conf<.9)},
  clear(){$('who').textContent='\u00a0';$('sent').textContent='';note('')},
  logged(m){hist('ev',[[m.text]])},info(m){hist('info',[[m.text]])},
+ do(m){$('do').hidden=false;$('do').className=m.level;$('dh').textContent=m.head;$('dd').textContent=m.detail},
  freq(m){$('freq').textContent=m.mhz.toFixed(4)+' MHz'},
  retune(){sigs.forEach(s=>s.el.remove());sigs=[];ahead=[];letters=[]}};
 const es=new EventSource('/events');es.onmessage=e=>{const m=JSON.parse(e.data);on[m.kind](m)};
@@ -2083,7 +2582,12 @@ def cmd_contest(a):
     print(f"Call list: {len(book.calls)} stations from {path}" if book else
           "No call list found. Accuracy on weak callsigns is much better with one: use --calls MASTER.SCP")
     log = None if a.n1mm else ContestLog(a.log, a.call)      # N1MM keeps the log itself
-    c = Contest(a.call, a.sent, known, log.worked if log else (), to_me=a.n1mm)
+    if a.contest != "auto" and a.contest not in CONTESTS:
+        sys.exit(f"Don't know '{a.contest}'. Run  python morse_ai.py contests  to see the list.")
+    c = ContestX(a.call, a.contest, a.sent, known, log.worked if log else (), a.n1mm,
+                 load_history(a.history) if a.history else None)
+    print(f"Exchange: {c.fmt.title if a.contest != 'auto' else 'chosen by what follows CQ (or use --contest)'}"
+          + (f", {len(c.history)} stations in the call history" if a.history else ""))
     if book:
         book.recent[a.call.upper()] = 1
     radio = N1MM(a.n1mm_port) if a.n1mm else None
@@ -2093,7 +2597,7 @@ def cmd_contest(a):
     link = RigLink(a.rig) if a.rig else None
     total = len(log.rows) if log else 0
     d, overs = MultiDecoder(load_model(a.model), None, a.low, a.high, a.delay), Overs()
-    mhz = 0.0
+    mhz, said, clear = 0.0, None, {}
     view = LiveView(a, f"{a.call.upper()} contest mode" + (f", replaying {os.path.basename(a.wav)}" if a.wav else ""),
                     True) if a.window else None
     if view and DEV.type == "cuda":
@@ -2129,12 +2633,22 @@ def cmd_contest(a):
     def report(events, mhz):
         nonlocal total
         for e in events:
+            if e[0] == "contest":
+                print(f"      === {e[1]}")
+                tell("info", text=f"Now reading: {e[1]}")
+                continue
+            if e[0] in ("heard", "fact"):        # what other people are telling each other
+                text = f"{e[1]} sends {e[2]}" + (f"  ({e[4]})" if e[4] else "" if e[3] >= .8 else "  (unsure)") \
+                    if e[0] == "heard" else f"{e[1]}: {e[2]}"
+                print(f"      ... {text}")
+                tell("info", text=text)
+                continue
             if e[0] == "call":
                 tell("call", call=e[1], conf=e[2], dupe=bool(e[3]), hint=e[4].strip())
                 print(f"      >>> {e[1]}  ({e[2]:.0%})" + ("  WORKED BEFORE" if e[3] else "") + e[4])
             elif e[0] == "exchange":
                 tell("exchange", call=e[1], got=e[2], conf=e[3])
-                print(f"      >>> {e[1]} sent you: 599 {e[2] or '(exchange missed)'}  ({e[3]:.0%})")
+                print(f"      >>> {e[1]} sent you: {e[2] or '(exchange missed)'}  ({e[3]:.0%})")
             elif log:
                 log.add(*e[1:], band_of(mhz) or a.band, mhz)
                 total += 1
@@ -2168,6 +2682,12 @@ def cmd_contest(a):
                 if len(text) < 2 and not c.pending:
                     continue
                 track = next((k for k in d.tracks if k["f"] == f), None)
+                if book:                         # heard clearly twice: it is real, listed or not
+                    for word in text.split():
+                        if CALL.fullmatch(word):
+                            clear[word] = clear.get(word, 0) + 1
+                            if clear[word] >= 2:
+                                book.recent[word] = 1
                 toks = refine(cs, track, book, a.numbers)
                 best = " ".join(t if p >= .7 else t.lower() for t, p in toks)
                 changed = clean(best).replace(" ", "") != clean(text).replace(" ", "")
@@ -2179,6 +2699,11 @@ def cmd_contest(a):
                     tell("freq", mhz=mhz)
                 report(c.over(toks, d.done, band_of(mhz) or a.band, f), mhz)
             report(c.settle(d.done), mhz)
+            now_do = c.coach(d.done)
+            if now_do != said:
+                said = now_do
+                print(f"      [{now_do[0]}] {now_do[1]}", flush=True)
+                tell("do", head=now_do[0], detail=now_do[1], level=now_do[2])
     except KeyboardInterrupt:
         pass
     report(c.settle(d.done, True), mhz)
@@ -2471,10 +2996,13 @@ def main():
     s.add_argument("--all", action="store_true", help="try every Windows sound system, not just MME")
     add("gpu", cmd_gpu)
     add("bands", cmd_bands)
+    add("contests", cmd_contests)
     s = add("contest", cmd_contest, True)
     s.set_defaults(delay=1.0)
     s.add_argument("--call", required=True, help="your callsign")
-    s.add_argument("--sent", default="", help='the exchange you send after 5NN, such as 05, or "serial"')
+    s.add_argument("--sent", default="", help='the exchange you send, such as 05 or "DAVE AZ", or "serial"')
+    s.add_argument("--contest", default="auto", help="which exchange to expect; the contests command lists them")
+    s.add_argument("--history", help="N1MM call history file, to check exchanges against")
     s.add_argument("--device", help="input number or name from the devices command")
     s.add_argument("--band", default="", help="band for the log when no --rig, such as 20m")
     s.add_argument("--rig", help="rigctld address, only to read the frequency for the log")
