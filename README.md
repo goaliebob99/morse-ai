@@ -4,6 +4,8 @@ A Morse code (CW) reader for weak signals. It listens to your radio's audio, rea
 once, and shows the text, the callsigns and the contest exchanges on screen. It was built so that someone who does not know code can
 follow a contest.
 
+It is free, open source software for the ham radio community, by Robert Nemitz, K9SAT.
+
 **It never transmits.** It has no transmit command. Your logger or your own key does all the sending.
 
 Contents:
@@ -23,6 +25,7 @@ Contents:
 13. Files and folders
 14. When something goes wrong
 15. How good is it?
+16. License
 
 ---
 
@@ -541,7 +544,7 @@ It sends only frequency and CW-mode commands. Still, turn VOX and break-in off, 
 | `contest_log.csv`, `.adi` | Its own log, when used without N1MM | Your choice |
 | `errors.txt` | Faults it stepped over. Please send it along | Yes |
 | `previous_version` | The program files from the version before | Yes |
-| `README.txt`, `CHANGELOG.txt` | This guide, and what changed in each version | Yes |
+| `README.txt`, `CHANGELOG.txt`, `LICENSE.txt` | This guide, what changed in each version, and the license | Yes, but keep the license with any copy you share |
 | `STATUS.md` | Development notes and test results | Yes |
 | `example.wav` | A test recording | Yes |
 
@@ -586,3 +589,10 @@ On 521 pieces of two real contests, received on one station's FTDX10, the networ
 - It handles about 9 to 42 WPM best, and the characters A to Z, 0 to 9 and `/ ? . , =`
 
 Always check an unusual call or number before you log it.
+
+## 16. License
+
+Copyright (c) 2026 Robert Nemitz, K9SAT. Morse AI, including the network supplied with it, is free and open source under the MIT License. You may use it, change it and share
+it, as long as you keep the copyright and license notice with it. It comes with no warranty. The full text is in `LICENSE.txt` (`LICENSE` on GitHub).
+
+Python, PyTorch and the other packages it installs have their own licenses, and so do callsign lists such as `MASTER.SCP`, which are not included.
