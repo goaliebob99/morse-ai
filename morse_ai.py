@@ -6,8 +6,10 @@ morse_ai.py - neural-network Morse (CW) decoder for weak signals.
   python morse_ai.py devices                       list audio inputs
   python morse_ai.py listen [--device N]           decode the microphone or radio input
   python morse_ai.py listen --learn                same, and keep learning from what it hears
-  python morse_ai.py listen --learn --rig localhost:4532 --scan 7.000-7.050,14.000-14.060
-                                                   tune the radio itself, hunting for Morse
+  python morse_ai.py listen --learn --rig localhost:4532 --scan auto
+                                                   tune up and down the ham bands, learning
+  python morse_ai.py contest --call W1AW --sent 05 copy a contest while you do the sending
+  python morse_ai.py bands                         show the built-in CW frequencies
   python morse_ai.py study band.wav                learn from a long recording, no transcript
   python morse_ai.py decode recording.wav          decode a WAV file
   python morse_ai.py simulate "CQ DE W1AW" t.wav --snr -10    make a test signal
@@ -17,7 +19,7 @@ morse_ai.py - neural-network Morse (CW) decoder for weak signals.
 Output: UPPERCASE = confident, lowercase = best guess, treat with suspicion.
 SNR figures are key-down signal power against noise in a 2500 Hz bandwidth.
 """
-import argparse, copy, glob, math, os, queue, shutil, socket, sys, threading, time
+import argparse, copy, csv, glob, math, os, queue, re, shutil, socket, sys, threading, time
 import numpy as np
 import torch
 import torch.nn as nn
@@ -323,7 +325,7 @@ def to_baseband(audio, f0):
     return y[DECIM // 2::DECIM].astype(np.complex64)
 
 
-def find_tones(audio, lo, hi, count=4):
+def find_tones(audio, lo, hi, count=4, above=1.5):
     """Likely signal frequencies: narrow peaks standing above the local noise floor."""
     f, p = sps.welch(audio, AUDIO_FS, nperseg=2048, nfft=4096)
     floor = sps.medfilt(p, 201) + 1e-20
@@ -331,7 +333,7 @@ def find_tones(audio, lo, hi, count=4):
     found = []
     for _ in range(count):
         k = int(r.argmax())
-        if r[k] < 1.5:
+        if r[k] < above:
             break
         found.append(float(f[k]))
         r[np.abs(f - f[k]) < 25] = 0
@@ -612,26 +614,70 @@ def cmd_devices(a):
     print(get_sounddevice().query_devices())
 
 
-class Rig:
-    """Receive-only radio control through Hamlib's rigctld. It sends only the
-    frequency (F) and mode (M) commands and has no way to key the transmitter."""
-    def __init__(self, address, ranges, step, dwell):
+# CW parts of the ham bands, in MHz. Listening only: check your licence before sending.
+CW_BANDS = {
+    "160m": (1.800, 1.840), "80m": (3.500, 3.570), "40m": (7.000, 7.060),
+    "30m": (10.100, 10.130), "20m": (14.000, 14.069), "17m": (18.068, 18.099),
+    "15m": (21.000, 21.069), "12m": (24.890, 24.914), "10m": (28.000, 28.069),
+    "6m": (50.080, 50.100),
+}
+CW_SPOTS = {
+    # QRP, slow-speed and club calling frequencies
+    "calling": [1.810, 3.560, 7.030, 7.040, 7.055, 10.106, 10.116, 14.050, 14.058, 14.060,
+                18.096, 21.050, 21.060, 24.906, 28.050, 28.060],
+    # ARRL code practice and bulletins: clean, machine-sent text on a published schedule
+    "w1aw": [1.8025, 3.5815, 7.0475, 14.0475, 18.0775, 21.0675, 28.0675],
+    # NCDXF/IARU beacons: 18 stations worldwide, taking turns around the clock
+    "beacons": [14.100, 18.110, 21.150, 24.930, 28.200],
+}
+DAY_BANDS = ["20m", "17m", "15m", "12m", "10m", "30m", "40m"]
+NIGHT_BANDS = ["40m", "80m", "30m", "160m", "20m"]
+ADIF_BANDS = {"160m": (1.8, 2), "80m": (3.5, 4), "60m": (5, 5.5), "40m": (7, 7.3), "30m": (10.1, 10.15),
+              "20m": (14, 14.35), "17m": (18.068, 18.168), "15m": (21, 21.45), "12m": (24.89, 24.99),
+              "10m": (28, 29.7), "6m": (50, 54), "2m": (144, 148)}
+
+
+def band_of(mhz):
+    return next((b for b, (lo, hi) in ADIF_BANDS.items() if lo <= mhz <= hi), "")
+
+
+def scan_stops(spec, step, hour=None):
+    """Turn "auto", "20m,40m", "w1aw" or "7.000-7.050" into a list of frequencies in Hz."""
+    out = []
+    for part in spec.lower().replace(" ", "").split(","):
+        if part == "auto":
+            hour = time.localtime().tm_hour if hour is None else hour
+            names = DAY_BANDS if 7 <= hour < 18 else NIGHT_BANDS
+        elif part in ("all", "bands"):
+            names = list(CW_BANDS)
+        else:
+            names = [part]
+        for n in names:
+            if n in CW_SPOTS:
+                out += [round(f * 1e6) for f in CW_SPOTS[n]]
+                continue
+            try:
+                lo, hi = CW_BANDS[n] if n in CW_BANDS else [float(v) for v in n.split("-")]
+            except ValueError:
+                sys.exit(f"Don't know '{n}'. Use auto, all, {', '.join(CW_BANDS)}, "
+                         f"{', '.join(CW_SPOTS)}, or MHz ranges like 7.000-7.050")
+            out += range(round(lo * 1e6), round(hi * 1e6) + 1, step)
+    if not out:
+        sys.exit("Nothing to scan: the first frequency in a range must be the lower one.")
+    return out
+
+
+class RigLink:
+    """Receive-only radio control through Hamlib's rigctld. It uses only the frequency
+    (F, f) and mode (M) commands and has no way to key the transmitter."""
+    def __init__(self, address):
         host, _, port = address.partition(":")
         try:
             self.sock = socket.create_connection((host, int(port or 4532)), timeout=5)
         except OSError as e:
             sys.exit(f"Cannot reach rigctld at {address} ({e}). Start it first; see README.md.")
-        self.freqs = []
-        for part in ranges.split(","):
-            lo, hi = (round(float(v) * 1e6) for v in part.split("-"))
-            self.freqs += range(lo, hi + 1, step)
-        if not self.freqs:
-            sys.exit("--scan needs ranges in MHz, for example 7.000-7.050")
-        self.dwell, self.i, self.since, self.heard = dwell, -1, 0.0, 0.0
-        self.send("M CW 0", must=False)
-        self.next(0.0)
 
-    def send(self, cmd, must=True):
+    def ask(self, cmd):
         self.sock.sendall((cmd + "\n").encode())
         reply = b""
         while not reply.endswith(b"\n"):
@@ -639,19 +685,379 @@ class Rig:
             if not got:
                 raise OSError("rigctld closed the connection")
             reply += got
-        if must and b"RPRT 0" not in reply:
-            print(f"\n[radio refused '{cmd}': {reply.decode(errors='replace').strip()}]")
+        return reply.decode(errors="replace").strip()
+
+    def tune(self, hz):
+        reply = self.ask(f"F {hz}")
+        if "RPRT 0" not in reply:
+            print(f"\n[radio refused {hz / 1e6:.4f} MHz: {reply}]")
+
+    def mhz(self):
+        try:
+            return float(self.ask("f").split()[0]) / 1e6
+        except (OSError, ValueError, IndexError):
+            return 0.0
+
+
+class Scanner:
+    """Sweeps up through the list and back down, and drops in more often on
+    frequencies where it has already heard good Morse."""
+    PEEK = 3.5                                  # seconds before giving up on an empty spot
+
+    def __init__(self, link, spec, step, dwell, longest):
+        self.link, self.spec, self.step, self.dwell, self.longest = link, spec, step, dwell, longest
+        self.stops, self.i, self.dir, self.n = scan_stops(spec, step), -1, 1, 0
+        self.hot, self.rng = {}, np.random.default_rng()
+        self.freq, self.since, self.heard, self.peeked = 0, 0.0, 0.0, False
+        link.ask("M CW 1000")                   # wide enough to hear between stops
+        self.next(0.0)
 
     def next(self, now):
-        self.i = (self.i + 1) % len(self.freqs)
-        self.send(f"F {self.freqs[self.i]}")
+        self.n += 1
+        others = [f for f in self.hot if f != self.freq]
+        if self.n % 8 == 0 and others:
+            w = np.array([self.hot[f] for f in others], float)
+            self.freq = others[self.rng.choice(len(others), p=w / w.sum())]
+        else:
+            if self.dir > 0 and self.i + 1 >= len(self.stops):
+                self.dir = -1                    # reached the top: work back down
+            elif self.dir < 0 and self.i <= 0:
+                self.dir = 1
+                self.stops = scan_stops(self.spec, self.step)   # "auto" follows the clock
+            self.i = min(max(self.i + self.dir, 0), len(self.stops) - 1)
+            self.freq = self.stops[self.i]
+        self.link.tune(self.freq)
         self.since = self.heard = now
+        self.peeked = False
 
-    def should_move(self, now, new, longest=180):
-        """Stay while confident letters keep coming, for up to three minutes."""
-        if sum(p >= 0.8 for c, _, p in new if c != " ") >= 1:
+    def should_move(self, now, new, audio, lo, hi):
+        good = sum(p >= 0.8 for c, _, p in new if c != " ")
+        if good:
             self.heard = now
-        return now - max(self.since, self.heard) > self.dwell or now - self.since > longest
+            self.hot[self.freq] = min(self.hot.get(self.freq, 0) + good, 500)
+        if not self.peeked and now - self.since >= self.PEEK:
+            self.peeked = True
+            if not find_tones(audio, lo, hi, 1, 2.5):        # nothing but hiss
+                self.hot[self.freq] = self.hot.get(self.freq, 0) // 2
+                if not self.hot[self.freq]:
+                    del self.hot[self.freq]
+                return True
+        return now - max(self.since, self.heard) > self.dwell or now - self.since > self.longest
+
+
+def cmd_bands(a):
+    for n, (lo, hi) in CW_BANDS.items():
+        print(f"{n:8} {lo:.3f} to {hi:.3f} MHz")
+    for n, f in CW_SPOTS.items():
+        print(f"{n:8} " + ", ".join(f"{v:.4f}".rstrip("0") for v in f))
+    print("auto     by day:", ", ".join(DAY_BANDS), "\n         by night:", ", ".join(NIGHT_BANDS))
+
+
+# -------------------------------------------------------------------- contest mode
+class MultiDecoder(Decoder):
+    """Reads every Morse signal in the audio at once: your sidetone and each caller."""
+    def __init__(self, *args, **kw):
+        super().__init__(*args, **kw)
+        self.tracks = []
+
+    def _window(self, end, until):
+        a = max(self.t0, end - self.WINDOW)
+        x = self.buf[round((a - self.t0) * AUDIO_FS):round((end - self.t0) * AUDIO_FS)]
+        since, self.done = self.done, until
+        if len(x) < AUDIO_FS or not np.any(x):
+            return []
+        self.tracks = [k for k in self.tracks if end - k["seen"] < 10]
+        tones = [k["f"] for k in self.tracks]
+        for f in find_tones(x, self.lo, self.hi, 8):
+            if all(abs(f - g) > 22 for g in tones):
+                tones.append(f)
+        if not tones:
+            return []
+        bb = np.stack([to_baseband(x, f) for f in tones])
+        with torch.no_grad():
+            lp = self.model(features(torch.from_numpy(bb).to(DEV))).cpu()
+        res = [ctc_chars(l) for l in lp]
+        near = np.abs(np.stack([np.convolve(b, np.ones(12) / 12, "same") for b in bb]))
+        loud = np.percentile(near, 90, axis=1)
+        out, kept = [], []
+        strong = [sum(k["n"] for k in self.tracks if k["f"] == f) >= 4 for f in tones]
+        for i in sorted(range(len(tones)), key=lambda i: (not strong[i], -loud[i])):
+            r = [c for c in res[i] if c[0] != " "]
+            if sum(2 * c[2] - 1 for c in r) < 1.0:
+                continue
+            # A loud signal can be read again a little way off its pitch: drop that echo.
+            if any(abs(tones[i] - tones[j]) < 95 and
+                   sum(any(c[0] == d[0] and abs(c[1] - d[1]) < .15 for d in res[j]) for c in r) > .5 * len(r)
+                   for j in kept):
+                continue
+            kept.append(i)
+            k = next((k for k in self.tracks if k["f"] == tones[i]), None)
+            if k is None:
+                k = dict(f=tones[i], last=" ", last_t=-1.0, seen=end, n=0)
+                self.tracks.append(k)
+            for c, t, p in res[i]:
+                t += a
+                if not since - .15 <= t < until or t <= k["last_t"]:
+                    continue
+                if c == k["last"] and (c == " " or t - k["last_t"] < .12):
+                    continue
+                out.append((c, t, p, k["f"]))
+                k["last"], k["last_t"], k["seen"], k["n"] = c, t, end, k["n"] + 1
+        return sorted(out, key=lambda c: c[1])
+
+
+CALL = re.compile(r"(?:[A-Z0-9]{1,3}/)?(?:[A-Z]{1,2}[0-9]{1,2}|[0-9][A-Z][0-9]{1,2})[A-Z]{1,4}(?:/[A-Z0-9]{1,4})?")
+ENDERS = {"TU", "K", "KN", "BK", "R", "EE", "73", "DE", "QRZ", "TEST", "CQ", "AR", "SK", "ES", "GL"}
+
+
+def uncut(tok):
+    """Undo cut numbers: TT8 -> 008, 1N -> 19, A4 -> 14. Letters alone are left as sent."""
+    if re.fullmatch(r"A[0-9TN]+", tok) and re.search(r"[0-9]", tok):
+        tok = "1" + tok[1:]
+    if re.fullmatch(r"[0-9TNO]+", tok) and re.search(r"[0-9]|TT", tok):
+        return tok.translate(str.maketrans("TNO", "090"))
+    return tok
+
+
+class Contest:
+    """Follows the exchange. Whoever is addressed by callsign before a report is
+    receiving it, which tells your sending apart from theirs."""
+    def __init__(self, mycall, sent="", known=(), worked=()):
+        self.my, self.sent = mycall.upper(), sent
+        self.known, self.worked = set(known), set(worked)
+        self.serial = 1 if sent.lower() == "serial" else None
+        self.prev, self.saw_me = None, -1e9
+        self.reset(None)
+
+    def reset(self, call, conf=0.0):
+        self.call, self.conf, self.mine, self.theirs, self.logged = call, conf, None, None, False
+        self.last_from, self.pending = None, None
+
+    def settle(self, now, force=False):
+        """Log a finished contact, once there has been time for a late exchange."""
+        if not self.pending or (now < self.pending[0] + 2.5 and not force):
+            return []
+        band, conf = self.pending[1:3]
+        self.pending, self.logged = None, True
+        if not self.theirs:
+            conf = 0.0
+        mine = f"{self.serial:03d}" if self.serial else (self.sent or self.mine)
+        ev = [("qso", self.call, mine, self.theirs, min(self.conf, conf), (self.call, band) in self.worked)]
+        self.worked.add((self.call, band))
+        if self.serial:
+            self.serial += 1
+        return ev
+
+    def is_me(self, tok, conf):
+        return tok == self.my or (conf < .9 and len(tok) >= 4 and edit_distance(tok, self.my) == 1
+                                  and tok not in self.known)
+
+    def hint(self, call, conf):
+        if not self.known or call in self.known:
+            return ""
+        near = [k for k in self.known if abs(len(k) - len(call)) < 2 and edit_distance(k, call) == 1]
+        return "  not in call list" + (f", maybe {' or '.join(sorted(near)[:3])}" if near else "")
+
+    def over(self, tokens, now, band="", pitch=0):
+        """tokens: [(text, confidence)]. Returns a list of events."""
+        ev, i = [], 0
+        # The rest of a report that arrived in two bursts, "5NN" then "15".
+        if self.pending and tokens and abs(pitch - self.pending[3]) < 20:
+            t, c = tokens[0]
+            if re.fullmatch(r"[A0-9TNO]{1,4}", t) and re.search(r"[0-9]|TT", uncut(t)):
+                if uncut(t) != self.theirs.split(" ")[-1]:
+                    split = len(uncut(t)) == 1 or len(self.theirs.split(" ")[-1]) == 1
+                    whole = not self.theirs          # nothing had arrived yet, so no guesswork
+                    self.theirs = (self.theirs + ("" if split else " ") + uncut(t)).strip()
+                    self.pending = (now, band, min(c, self.pending[2], 1 if whole else .7), pitch)
+                    ev.append(("exchange", self.call, self.theirs, c))
+                tokens = tokens[1:]
+        toks = []
+        for t, c in tokens:                      # a missed word space: split K1ABC5NN / 5NN05
+            m = re.fullmatch(r"(.*?)(5NN|599|5N9|59N)(.*)", t)
+            if m and not CALL.fullmatch(t):
+                toks += [(p, c) for p in m.groups() if p]
+            else:
+                toks.append((t, c))
+        while i < len(toks):
+            t, c = toks[i]
+            i += 1
+            if CALL.fullmatch(t):
+                if self.is_me(t, c):
+                    self.saw_me, self.prev = now, "me"
+                    continue
+                if t != self.call:
+                    same = self.call and not self.theirs and edit_distance(t, self.call) <= 2
+                    if same and c <= self.conf:
+                        self.prev = "them"       # probably a worse copy of the same call
+                        continue
+                    keep = (self.mine, self.last_from) if same else (None, None)
+                    ev += self.settle(now, True)
+                    self.reset(t, c)
+                    self.mine, self.last_from = keep
+                    ev.append(("call", t, c, (t, band) in self.worked, self.hint(t, c)))
+                else:
+                    self.conf = max(self.conf, c)
+                self.prev = "them"
+            elif t in ("5NN", "599", "5N9", "59N"):
+                got, cs = [], [c]
+                while i < len(toks) and toks[i][0] not in ENDERS and not CALL.fullmatch(toks[i][0]) \
+                        and toks[i][0] not in ("5NN", "599") and len(got) < 3:
+                    u = uncut(toks[i][0])
+                    if not got or u != got[-1]:
+                        got.append(u)
+                    cs.append(toks[i][1])
+                    i += 1
+                who = {"them": "me", "me": "them"}.get(self.prev)
+                if who is None:
+                    who = {"me": "them", "them": "me"}.get(self.last_from)
+                self.prev = "report"
+                if not self.call or not who:
+                    continue
+                text = " ".join(got)
+                self.last_from = who
+                if who == "me":
+                    self.mine = text
+                else:
+                    self.theirs = text
+                    ev.append(("exchange", self.call, text, min(cs)))
+                if self.theirs is not None and self.mine is not None and not self.logged \
+                        and not self.pending and now - self.saw_me < 120:
+                    self.pending = (now, band, min(cs), pitch)
+            else:
+                if t in ("CQ", "QRZ"):
+                    ev += self.settle(now, True)
+                    self.reset(None)
+                self.prev = "word" if t != "DE" else self.prev
+        return ev
+
+
+class Overs:
+    """Groups letters into bursts of sending, one group per signal."""
+    def __init__(self):
+        self.open = {}
+
+    def add(self, chars, frontier):
+        for c, t, p, f in chars:
+            self.open.setdefault(f, []).append((c, t, p))
+        done = []
+        for f, cs in list(self.open.items()):
+            ts = [t for _, t, _ in cs]
+            step = np.median(np.diff(ts)) if len(ts) > 3 else .5
+            if frontier - ts[-1] > min(max(2.6 * step, .8), 2.0):
+                done.append((ts[-1], f, self.open.pop(f)))
+        return [(f, self.tokens(cs), show(cs).strip()) for _, f, cs in sorted(done)]
+
+    @staticmethod
+    def tokens(cs):
+        out, w, ps = [], "", []
+        for c, _, p in cs + [(" ", 0, 0)]:
+            if c != " ":
+                w += c; ps.append(p)
+            elif w:
+                out.append((w, min(ps))); w, ps = "", []
+        return out
+
+
+class ContestLog:
+    def __init__(self, base, mycall):
+        self.csv, self.adi, self.my = base + ".csv", base + ".adi", mycall.upper()
+        self.worked = set()
+        if os.path.exists(self.csv):
+            with open(self.csv, newline="", encoding="utf-8") as f:
+                self.rows = list(csv.DictReader(f))
+            self.worked = {(q["call"], q["band"]) for q in self.rows}
+        else:
+            self.rows = []
+            with open(self.csv, "w", newline="", encoding="utf-8") as f:
+                csv.writer(f).writerow(["utc", "band", "mhz", "call", "sent", "received", "confidence", "dupe"])
+            with open(self.adi, "w", encoding="utf-8") as f:
+                f.write("Contest log from morse_ai\n<ADIF_VER:5>3.1.0 <PROGRAMID:8>morse_ai <EOH>\n")
+
+    def add(self, call, sent, got, conf, dupe, band, mhz):
+        now = time.gmtime()
+        with open(self.csv, "a", newline="", encoding="utf-8") as f:
+            csv.writer(f).writerow([time.strftime("%Y-%m-%d %H:%M:%S", now), band, f"{mhz:.4f}" if mhz else "",
+                                    call, f"599 {sent}".strip(), f"599 {got}".strip(), f"{conf:.0%}",
+                                    "yes" if dupe else ""])
+        q = dict(CALL=call, QSO_DATE=time.strftime("%Y%m%d", now), TIME_ON=time.strftime("%H%M%S", now),
+                 MODE="CW", BAND=band, FREQ=f"{mhz:.5f}" if mhz else "", RST_SENT="599", RST_RCVD="599",
+                 STX_STRING=sent, SRX_STRING=got, STATION_CALLSIGN=self.my)
+        with open(self.adi, "a", encoding="utf-8") as f:
+            f.write(" ".join(f"<{k}:{len(v)}>{v}" for k, v in q.items() if v) + " <EOR>\n")
+
+
+def audio_source(a, what):
+    """Yield (block at AUDIO_FS, seconds) from the sound card until Ctrl+C."""
+    sd, q = get_sounddevice(), queue.Queue()
+    dev = int(a.device) if a.device and a.device.isdigit() else a.device
+    info = sd.query_devices(dev, "input")
+    fs = int(info["default_samplerate"])
+    g = math.gcd(fs, AUDIO_FS)
+    print(f"{what} {info.get('name', 'default input')} on {DEV}. Ctrl+C stops.\n")
+    quiet = 0
+    with sd.InputStream(device=dev, samplerate=fs, channels=1, blocksize=fs // 4,
+                        callback=lambda x, n, t, s: q.put(x[:, 0].copy())):
+        while True:
+            try:
+                x = q.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            quiet = quiet + 1 if np.abs(x).max() < 1e-4 else 0
+            if quiet == 40:
+                print("[no sound is arriving: check the input, its level and microphone permission]")
+            yield sps.resample_poly(x, AUDIO_FS // g, fs // g)
+
+
+def cmd_contest(a):
+    if not CALL.fullmatch(a.call.upper()):
+        sys.exit(f"'{a.call}' does not look like a callsign.")
+    known = ()
+    if a.calls:
+        with open(a.calls, encoding="utf-8", errors="ignore") as f:
+            known = {l.strip().upper() for l in f if l.strip() and l[0] != "#"}
+    log = ContestLog(a.log, a.call)
+    c = Contest(a.call, a.sent, known, log.worked)
+    if c.serial:
+        c.serial = len(log.rows) + 1
+        print(f"Your next number: {c.serial:03d}")
+    link = RigLink(a.rig) if a.rig else None
+    total = len(log.rows)
+    d, overs = MultiDecoder(load_model(a.model), None, a.low, a.high, a.delay), Overs()
+    mhz = 0.0
+
+    def report(events, mhz):
+        nonlocal total
+        for e in events:
+            if e[0] == "call":
+                print(f"      >>> {e[1]}  ({e[2]:.0%})" + ("  WORKED BEFORE" if e[3] else "") + e[4])
+            elif e[0] == "exchange":
+                print(f"      >>> {e[1]} sent you: 599 {e[2] or '(exchange missed)'}  ({e[3]:.0%})")
+            else:
+                log.add(*e[1:], band_of(mhz) or a.band, mhz)
+                total += 1
+                print(f"      *** LOGGED {total}: {e[1]}  sent {e[2]}  received {e[3] or '?'}"
+                      + ("  CHECK THIS ONE" if e[4] < .9 else "") + ("  DUPE" if e[5] else "")
+                      + (f"   next number {c.serial:03d}" if c.serial else ""), flush=True)
+    if a.wav:
+        w = read_wav(a.wav)
+        source = (w[i:i + 2000] for i in range(0, len(w), 2000))
+    else:
+        source = audio_source(a, "Contest mode, listening to")
+    try:
+        for x in source:
+            heard = overs.add(d.feed(x), d.done)
+            for f, toks, text in heard:
+                if len(text) < 2 and not c.pending:
+                    continue
+                print(f"{time.strftime('%H:%M:%S')} {f:5.0f} Hz  {text}", flush=True)
+                mhz = link.mhz() if link else 0.0
+                report(c.over(toks, d.done, band_of(mhz) or a.band, f), mhz)
+            report(c.settle(d.done), mhz)
+    except KeyboardInterrupt:
+        pass
+    report(c.settle(d.done, True), mhz)
+    print(f"\n{total} contacts in {log.csv} and {log.adi}")
 
 
 def cmd_listen(a):
@@ -663,7 +1069,7 @@ def cmd_listen(a):
         learner.decoder, d.learner = d, learner
         threading.Thread(target=learner.run, daemon=True).start()
     if a.rig and not a.scan:
-        sys.exit("--rig also needs --scan, for example --scan 7.000-7.050")
+        sys.exit("--rig also needs --scan, for example --scan auto")
     rig, now, skip = None, 0.0, 0
     dev = int(a.device) if a.device and a.device.isdigit() else a.device
     fs = int(sd.query_devices(dev, "input")["default_samplerate"])
@@ -675,7 +1081,8 @@ def cmd_listen(a):
     print(f"Listening to {name} on {DEV}, about {a.delay + .5:.1f} seconds behind. Ctrl+C stops.\n")
     quiet = 0
     if a.rig:
-        rig = Rig(a.rig, a.scan, a.scan_step, a.dwell)
+        rig = Scanner(RigLink(a.rig), a.scan, a.scan_step, a.dwell, a.stay)
+        print(f"Sweeping up and down {len(rig.stops)} stops: {a.scan}")
     shown, col = None, 0
     try:
         with sd.InputStream(device=dev, samplerate=fs, channels=1, blocksize=fs // 4,
@@ -693,7 +1100,7 @@ def cmd_listen(a):
                     skip -= 1
                     continue
                 new = d.feed(sps.resample_poly(x, AUDIO_FS // g, fs // g))
-                if rig and rig.should_move(now, new):
+                if rig and rig.should_move(now, new, d.buf, a.low, a.high):
                     rig.next(now)
                     d.reset()
                     shown, skip = None, 2
@@ -703,7 +1110,7 @@ def cmd_listen(a):
                 if not new:
                     continue
                 if shown is None or abs(d.tone - shown) > 20:
-                    where = f"{rig.freqs[rig.i] / 1e6:.4f} MHz, " if rig else ""
+                    where = f"{rig.freq / 1e6:.4f} MHz, " if rig else ""
                     head = f"\n[{where}tone {d.tone:.0f} Hz] "
                     print(head, end="")
                     if log:
@@ -819,6 +1226,17 @@ def main():
         return s
     add("devices", cmd_devices)
     add("gpu", cmd_gpu)
+    add("bands", cmd_bands)
+    s = add("contest", cmd_contest, True)
+    s.set_defaults(delay=1.0)
+    s.add_argument("--call", required=True, help="your callsign")
+    s.add_argument("--sent", default="", help='the exchange you send after 5NN, such as 05, or "serial"')
+    s.add_argument("--device", help="input number or name from the devices command")
+    s.add_argument("--band", default="", help="band for the log when no --rig, such as 20m")
+    s.add_argument("--rig", help="rigctld address, only to read the frequency for the log")
+    s.add_argument("--calls", help="callsign list to check against, such as MASTER.SCP")
+    s.add_argument("--log", default="contest_log", help="log name, without extension")
+    s.add_argument("--wav", help="practise on a recording instead of live audio")
     s = add("study", cmd_study, True)
     s.add_argument("wav", nargs="+")
     s.add_argument("--rounds", type=int, default=3)
@@ -828,8 +1246,9 @@ def main():
     s.add_argument("--learn", action="store_true", help="keep learning from what it hears")
     s.add_argument("--folder", default=os.path.join(HERE, "heard"), help="where learning clips are kept")
     s.add_argument("--rig", help="address of Hamlib rigctld, usually localhost:4532")
-    s.add_argument("--scan", help="MHz ranges to search, such as 7.000-7.050,14.000-14.060")
+    s.add_argument("--scan", help="auto, all, band names (40m,20m), calling, w1aw, beacons, or MHz ranges")
     s.add_argument("--scan-step", type=int, default=700, help="Hz between stops")
+    s.add_argument("--stay", type=float, default=180, help="longest time on one station, seconds")
     s.add_argument("--dwell", type=float, default=12, help="seconds without Morse before moving on")
     s.add_argument("--log", help="also append the text to this file")
     s = add("decode", cmd_decode, True)
