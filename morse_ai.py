@@ -326,13 +326,16 @@ def edit_distance(a, b):
     return d[-1]
 
 
+LOSS_DEV = DEV           # tune_gpu may find the loss runs faster on the processor
+
+
 def ctc_loss(model, x, labels):
-    lp = model(features(x.to(DEV, non_blocking=True)))
+    lp = model(features(x.to(DEV, non_blocking=True))).to(LOSS_DEV)
     lens = torch.tensor([len(l) for l in labels])
-    tgt = torch.tensor([C2I[c] for l in labels for c in l], dtype=torch.long, device=DEV)
+    tgt = torch.tensor([C2I[c] for l in labels for c in l], dtype=torch.long, device=LOSS_DEV)
     il = torch.full((len(labels),), lp.shape[1], dtype=torch.long)
     loss = F.ctc_loss(lp.transpose(0, 1), tgt, il, lens, reduction="none", zero_infinity=True)
-    return (loss / (lens.to(DEV) + 4)).mean()
+    return (loss / (lens.to(LOSS_DEV) + 4)).mean()
 
 
 def sim_batch(rng, size, lo, hi, seconds=None):
@@ -443,6 +446,60 @@ class Exam:
         print(f"    {'OVERALL':34}{self.score(now):8.1%}{self.score(new):8.1%}\n", flush=True)
 
 
+def tune_gpu(model, size):
+    """Try several ways of splitting the work and keep the fastest for this card. Windows lets a
+    program overflow graphics memory into ordinary memory, which works but is many times slower."""
+    global LOSS_DEV
+    free, total = torch.cuda.mem_get_info()
+    torch.cuda.set_per_process_memory_fraction(max(.2, min(.95, .92 * free / total)))
+    print(f"Testing the graphics card: {free / 1e9:.1f} of {total / 1e9:.1f} GB free", flush=True)
+    x, labels = sim_batch(np.random.default_rng(3), size, -8, 0, 13)
+    best = (0.0, size, DEV)
+
+    def speed(part, where):
+        global LOSS_DEV
+        LOSS_DEV = where
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats()
+        done, t = 0, 0.0
+        for i in range(4):                       # the first one only warms up
+            torch.cuda.synchronize()
+            t0 = time.time()
+            model.zero_grad()
+            ctc_loss(model, x[:part], labels[:part]).backward()
+            torch.cuda.synchronize()
+            if i:
+                done, t = done + part, t + time.time() - t0
+            if i and t > 8:
+                break
+        return done / t, torch.cuda.max_memory_allocated() / 1e9
+    model.train()
+    part, worse = size, 0
+    while part >= 8 and worse < 2:
+        try:
+            v, gb = speed(part, DEV)
+            print(f"  {part:4d} at a time: {v:6.0f} signals/s, {gb:.1f} GB", flush=True)
+            worse = 0 if v > best[0] else worse + 1
+            best = max(best, (v, part, DEV), key=lambda b: b[0])
+        except torch.cuda.OutOfMemoryError:
+            print(f"  {part:4d} at a time: does not fit", flush=True)
+        part //= 2
+    cpu = torch.device("cpu")
+    try:
+        v, gb = speed(best[1], cpu)
+        print(f"  {best[1]:4d} at a time, scoring on the processor: {v:6.0f} signals/s", flush=True)
+        if v > 1.1 * best[0]:
+            best = (v, best[1], cpu)
+    except torch.cuda.OutOfMemoryError:
+        pass
+    LOSS_DEV = best[2]
+    model.zero_grad()
+    torch.cuda.empty_cache()
+    print(f"Using {best[1]} at a time: {best[0]:.0f} signals/s."
+          + ("  That is slow for this card: please report these lines." if best[0] < 150 else ""), flush=True)
+    return math.ceil(size / best[1])
+
+
 def stay_awake(on):
     if os.name == "nt":
         import ctypes
@@ -510,12 +567,13 @@ def master(a):
     print(f"Training a {params / 1e6:.1f} million parameter network on "
           f"{torch.cuda.get_device_name(0) if gpu else 'the CPU'}, {size} signals at a time, {workers} CPU helpers, "
           f"{len(learner.clips)} clips from your radio.\nCtrl+C stops early and keeps your progress.", flush=True)
+    split = tune_gpu(model, size) if gpu else 1
     t = time.time()
     print("Starting the helpers...", flush=True)
     ready = next(data)
     print(f"Ready after {time.time() - t:.0f} s. A progress line follows every 30 seconds.", flush=True)
     rng = np.random.default_rng()
-    pieces, avg, waited, began, last, first = 1, None, 0.0, time.time(), time.time(), step
+    pieces, avg, waited, began, last, first = split, None, 0.0, time.time(), time.time(), step
     said, said_step, said_wait = time.time(), step, 0.0
     peak, looked, reread, known = a.lr or (6e-4 if a.improve else 1e-3), 0.0, time.time(), len(learner.names)
     stay_awake(True)
@@ -616,7 +674,7 @@ def master(a):
                     loss += part.item()
                 if len(learner.clips) >= Learner.NEED and grown > .4:
                     # Real signals off your radio, in every step. The more there are, the more they count.
-                    real = ctc_loss(model, *learner._batch(rng, learner.clips, learner.noise, max(8, k // 4)))
+                    real = ctc_loss(model, *learner._batch(rng, learner.clips, learner.noise, max(8, min(k, len(labels) // 4))))
                     (min(1.0, .2 + len(learner.clips) / 300) * real).backward()
             except torch.cuda.OutOfMemoryError:  # work through each batch in smaller pieces
                 opt.zero_grad()
@@ -706,11 +764,13 @@ def to_baseband(audio, f0):
     return y[DECIM // 2::DECIM].astype(np.complex64)
 
 
-def find_tones(audio, lo, hi, count=4, above=1.5):
+def find_tones(audio, lo, hi, count=4, above=1.5, band=None):
     """Likely signal frequencies: narrow peaks standing above the local noise floor."""
     f, p = sps.welch(audio, AUDIO_FS, nperseg=2048, nfft=4096)
     floor = sps.medfilt(p, 201) + 1e-20
     r = np.where((f >= lo) & (f <= hi), p / floor, 0)
+    if band is not None:
+        r = np.where(band.inside(f, p, lo, hi), r, 0)
     found = []
     for _ in range(count):
         k = int(r.argmax())
@@ -719,6 +779,21 @@ def find_tones(audio, lo, hi, count=4, above=1.5):
         found.append(float(f[k]))
         r[np.abs(f - f[k]) < 25] = 0
     return found
+
+
+class PassBand:
+    """Learns which pitches the radio's receive filter lets through. Outside it there is no hiss, so
+    anything found there was made in the audio path: doubles of a strong signal at twice its pitch,
+    or buzz at the difference between two signals."""
+    def __init__(self):
+        self.shape = None
+
+    def inside(self, f, p, lo, hi):
+        level = 10 * np.log10(sps.medfilt(p, 61) + 1e-20)
+        self.shape = level if self.shape is None else .97 * self.shape + .03 * level
+        want = (f >= lo) & (f <= hi)
+        ok = want & (self.shape > np.percentile(self.shape[want], 85) - 15)
+        return ok if ok.sum() * (f[1] - f[0]) >= 80 else want
 
 
 class Decoder:
@@ -1338,7 +1413,7 @@ class MultiDecoder(Decoder):
     """Reads every Morse signal in the audio at once: your sidetone and each caller."""
     def __init__(self, *args, **kw):
         super().__init__(*args, **kw)
-        self.tracks = []
+        self.tracks, self.band = [], PassBand()
 
     def reset(self):
         super().reset()
@@ -1352,7 +1427,7 @@ class MultiDecoder(Decoder):
             return []
         self.tracks = [k for k in self.tracks if end - k["seen"] < 10]
         tones = [k["f"] for k in self.tracks]
-        for f in find_tones(x, self.lo, self.hi, 8):
+        for f in find_tones(x, self.lo, self.hi, 8, band=self.band):
             if all(abs(f - g) > 22 for g in tones):
                 tones.append(f)
         if not tones:
