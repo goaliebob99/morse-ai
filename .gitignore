@@ -1,0 +1,15 @@
+# Networks are attached to releases; recordings and practice clips stay on your own PC
+*.pt
+*.npz
+*.zip
+*.flac
+*.wav
+!example.wav
+archive/
+heard/
+models/
+callsigns/
+contest_log*
+errors.txt
+__pycache__/
+update/
