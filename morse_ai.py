@@ -2,8 +2,13 @@
 """
 morse_ai.py - neural-network Morse (CW) decoder for weak signals.
 
+  python morse_ai.py gpu                           check whether the NVIDIA GPU is in use
   python morse_ai.py devices                       list audio inputs
-  python morse_ai.py listen [--device N]           decode live audio
+  python morse_ai.py listen [--device N]           decode the microphone or radio input
+  python morse_ai.py listen --learn                same, and keep learning from what it hears
+  python morse_ai.py listen --learn --rig localhost:4532 --scan 7.000-7.050,14.000-14.060
+                                                   tune the radio itself, hunting for Morse
+  python morse_ai.py study band.wav                learn from a long recording, no transcript
   python morse_ai.py decode recording.wav          decode a WAV file
   python morse_ai.py simulate "CQ DE W1AW" t.wav --snr -10    make a test signal
   python morse_ai.py learn clip.wav "CQ DE W1AW"   teach it from your own clip
@@ -12,7 +17,7 @@ morse_ai.py - neural-network Morse (CW) decoder for weak signals.
 Output: UPPERCASE = confident, lowercase = best guess, treat with suspicion.
 SNR figures are key-down signal power against noise in a 2500 Hz bandwidth.
 """
-import argparse, math, os, queue, sys, time
+import argparse, copy, glob, math, os, queue, shutil, socket, sys, threading, time
 import numpy as np
 import torch
 import torch.nn as nn
@@ -36,6 +41,7 @@ MORSE = {
 CHARS = " " + "".join(MORSE)                    # network class = index + 1
 C2I = {c: i + 1 for i, c in enumerate(CHARS)}   # class 0 is the CTC "blank"
 
+DEV = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 AUDIO_FS = 8000          # audio is resampled to this
 BB_FS = 250              # rate after mixing the tone down to 0 Hz
 DECIM = AUDIO_FS // BB_FS
@@ -147,10 +153,17 @@ def synth(rng, n, snr_lo, snr_hi):
     snr = rng.uniform(snr_lo, snr_hi)
     npow = BB_FS / (2500 * 10 ** (snr / 10))
     noise = (rng.standard_normal(n) + 1j * rng.standard_normal(n)) * math.sqrt(npow / 2)
-    if rng.random() < 0.3:                       # QRN: static crashes
-        for _ in range(rng.poisson(n / BB_FS * rng.uniform(.2, 1.5))):
-            a = rng.integers(n); k = int(rng.uniform(1, 25))
-            noise[a:a + k] *= rng.uniform(2, 8)
+    if rng.random() < 0.4:                       # hiss that is not flat across the band
+        fr = np.fft.fftfreq(n)
+        db = rng.uniform(-6, 6) * fr * 2 + rng.uniform(0, 3) * np.cos(
+            2 * np.pi * (fr * rng.uniform(.5, 3) + rng.random()))
+        noise = np.fft.ifft(np.fft.fft(noise) * 10 ** (db / 20))
+    if rng.random() < 0.4:                       # noise floor rising and falling
+        noise = noise * 10 ** (rng.uniform(1, 4) * slow_noise(rng, n, BB_FS, rng.uniform(.1, 1.5)) / 20)
+    if rng.random() < 0.45:                      # QRN: static crashes and crackle
+        for _ in range(rng.poisson(n / BB_FS * rng.uniform(.2, 3))):
+            a = rng.integers(n); k = min(n - a, int(rng.uniform(1, 60)))
+            noise[a:a + k] *= 1 + rng.uniform(1, 9) * np.exp(-3 * np.arange(k) / k)
     x = x + noise
     for _ in range(rng.choice([0, 0, 0, 1, 1, 2])):   # QRM: neighbouring stations
         off = rng.uniform(38, 120) * rng.choice([-1, 1])
@@ -168,7 +181,7 @@ _window = torch.hann_window(WIN)
 
 def features(x):
     """(batch, samples) complex baseband -> (batch, frames, bins) log spectrogram."""
-    fr = x.unfold(-1, WIN, HOP) * _window
+    fr = x.unfold(-1, WIN, HOP) * _window.to(x.device)
     p = torch.fft.fft(fr, n=NFFT).abs() ** 2
     p = torch.cat([p[..., -KEEP:], p[..., :KEEP + 1]], -1)
     db = torch.log(p + 1e-12)
@@ -197,13 +210,14 @@ def load_model(path):
     if not os.path.exists(path):
         sys.exit(f"Model file not found: {path}\nKeep morse_model.pt beside this program, "
                  "or make one with:  python morse_ai.py train")
-    m = MorseNet()
-    m.load_state_dict(torch.load(path, map_location="cpu", weights_only=True))
-    return m.eval()
+    sd = torch.load(path, map_location="cpu", weights_only=True)
+    m = MorseNet(sd["norm.weight"].shape[0])
+    m.load_state_dict(sd)
+    return m.to(DEV).eval()
 
 
 def save_model(m, path):
-    torch.save(m.state_dict(), path + ".tmp")
+    torch.save({k: v.cpu() for k, v in m.state_dict().items()}, path + ".tmp")
     os.replace(path + ".tmp", path)
 
 
@@ -231,12 +245,12 @@ def edit_distance(a, b):
 
 
 def ctc_loss(model, x, labels):
-    lp = model(features(x))
+    lp = model(features(x.to(DEV, non_blocking=True)))
     lens = torch.tensor([len(l) for l in labels])
-    tgt = torch.tensor([C2I[c] for l in labels for c in l], dtype=torch.long)
+    tgt = torch.tensor([C2I[c] for l in labels for c in l], dtype=torch.long, device=DEV)
     il = torch.full((len(labels),), lp.shape[1], dtype=torch.long)
     loss = F.ctc_loss(lp.transpose(0, 1), tgt, il, lens, reduction="none", zero_infinity=True)
-    return (loss / (lens + 4)).mean()
+    return (loss / (lens.to(DEV) + 4)).mean()
 
 
 def sim_batch(rng, size, lo, hi, seconds=None):
@@ -245,9 +259,30 @@ def sim_batch(rng, size, lo, hi, seconds=None):
     return torch.from_numpy(np.stack(xs)), ls
 
 
+class SimData(torch.utils.data.IterableDataset):
+    """Endless simulated batches, made by several CPU processes to keep a GPU busy."""
+    def __init__(self, size, level, seed):
+        self.size, self.level, self.seed = size, level, seed
+
+    def __iter__(self):
+        w = torch.utils.data.get_worker_info()
+        rng = np.random.default_rng([self.seed, w.id if w else 0])
+        while True:
+            lo = float(self.level[0])
+            yield sim_batch(rng, self.size, lo, lo + 14)
+
+
 def train(a):
-    rng = np.random.default_rng(a.seed)
-    model = MorseNet()
+    gpu = DEV.type == "cuda"
+    seed = a.seed if a.seed is not None else int(time.time())
+    size = a.batch or (128 if gpu else 32)
+    workers = a.workers if a.workers is not None else (min(8, max(1, (os.cpu_count() or 2) - 1)) if gpu else 0)
+    level = torch.zeros(1).share_memory_()       # weakest signal, shared with the workers
+    level[0] = -15 if a.resume else 4
+    data = iter(torch.utils.data.DataLoader(SimData(size, level, seed), batch_size=None,
+                                            num_workers=workers, pin_memory=gpu))
+    print(f"Training on {DEV}, batch {size}, {workers} helper processes")
+    model = MorseNet(a.hidden).to(DEV)
     if a.resume:
         model = load_model(a.model)
     opt = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-4)
@@ -262,8 +297,9 @@ def train(a):
             g["lr"] = lr
         # begin with loud signals, then dig steadily deeper into the noise
         lo = -15 if a.resume else 4 - 19 * min(1, q / 0.4)
+        level[0] = lo
         model.train()
-        loss = ctc_loss(model, *sim_batch(rng, 32, lo, lo + 14))
+        loss = ctc_loss(model, *next(data))
         opt.zero_grad(); loss.backward()
         nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt.step()
@@ -304,15 +340,22 @@ def find_tones(audio, lo, hi, count=4):
 
 class Decoder:
     """Streaming decoder. Each stretch of audio is read with context on both sides."""
-    WINDOW, STEP, LAG = 12.0, 2.0, 3.0
+    WINDOW, STEP = 12.0, 0.5
 
-    def __init__(self, model, tone=None, lo=300, hi=1200):
+    def __init__(self, model, tone=None, lo=300, hi=1200, lag=2.0, learner=None):
         self.model, self.fixed, self.lo, self.hi = model, tone, lo, hi
         self.buf = np.zeros(0, np.float32)
         self.t0 = 0.0            # time of buf[0]
         self.done = 0.0          # everything before this has been reported
         self.tone = tone
-        self.last = " "
+        self.last, self.last_t = " ", -1.0
+        self.LAG, self.learner = lag, learner
+
+    def reset(self):
+        """Forget the current station, for example after retuning."""
+        self.t0 += len(self.buf) / AUDIO_FS
+        self.done, self.last, self.last_t = self.t0, " ", self.t0
+        self.buf, self.tone = np.zeros(0, np.float32), self.fixed
 
     def feed(self, audio, final=False):
         """Add audio; returns newly decoded [(char, time, confidence)]."""
@@ -347,7 +390,7 @@ class Decoder:
             return []
         bb = torch.from_numpy(np.stack([to_baseband(x, f) for f in tones]))
         with torch.no_grad():
-            lp = self.model(features(bb))
+            lp = self.model(features(bb.to(DEV))).cpu()
         res = [ctc_chars(l) for l in lp]
         # The network itself judges which tone is really Morse.
         score = [sum(2 * c[2] - 1 for c in r if c[0] != " ") for r in res]
@@ -359,14 +402,145 @@ class Decoder:
                 if score[mine] > 1.0 or score[best] < 3.0:
                     best = mine                 # stay with the station we have
             elif score[best] < 1.0:
-                return []
+                best = None
+        if self.learner:
+            i = 0 if best is None else best
+            self.learner.offer(bb[i].numpy(), res[i], end)
+        if best is None:
+            return []
+        if not self.fixed:
             self.tone = tones[best]
         out = []
         for c, t, p in res[best]:
-            if since <= a + t < until and not (c == " " and self.last == " "):
-                out.append((c, a + t, p))
-                self.last = c
+            t += a
+            # Timing can shift slightly between readings, so look back a little and
+            # skip whatever has already been reported.
+            if not since - 0.15 <= t < until or t <= self.last_t:
+                continue
+            if c == self.last and (c == " " or t - self.last_t < 0.12):
+                continue
+            out.append((c, t, p))
+            self.last, self.last_t = c, t
         return out
+
+
+class Learner:
+    """Self-teaching. Copy that was strong enough to be sure about is buried in extra
+    noise, some of it recorded from your own band, and the network practises reading
+    it. A new version is used only if it does better on clips held back for testing
+    without getting worse on simulated signals."""
+    NEED, KEEP_MAX = 8, 600
+
+    def __init__(self, model, path, folder, log=print):
+        self.model, self.path, self.folder, self.log = model, path, folder, log
+        self.lock = threading.Lock()
+        self.clips, self.tests, self.noise = [], [], []
+        self.new, self.next_t, self.next_noise, self.decoder = 0, 0.0, 0.0, None
+        self.stop = threading.Event()
+        self.ref = None
+        os.makedirs(folder, exist_ok=True)
+        for f in sorted(glob.glob(os.path.join(folder, "*.npz")))[-self.KEEP_MAX:]:
+            z = np.load(f)
+            self._file(z["x"], str(z["text"]))
+
+    def _file(self, x, text):
+        with self.lock:
+            if not text:
+                self.noise = (self.noise + [x])[-100:]
+                return
+            self.new += 1
+            if (len(self.clips) + len(self.tests)) % 5 == 4:
+                self.tests = (self.tests + [(x, text)])[-60:]
+            else:
+                self.clips = (self.clips + [(x, text)])[-self.KEEP_MAX:]
+
+    def offer(self, x, chars, t):
+        n = int(Decoder.WINDOW * BB_FS)
+        if len(x) < n:
+            return
+        x = x[:n] / (np.sqrt(np.mean(np.abs(x[:n]) ** 2)) + 1e-12)
+        letters = [c for c in chars if c[0] != " "]
+        if len(letters) >= 8 and min(c[2] for c in chars) >= 0.9 and t >= self.next_t:
+            self.next_t = t + Decoder.WINDOW
+            text = "".join(c[0] for c in chars).strip()
+        elif not letters and t >= self.next_noise:
+            self.next_noise = t + 2 * Decoder.WINDOW
+            text = ""
+        else:
+            return
+        self._file(x, text)
+        np.savez(os.path.join(self.folder, f"{time.time_ns()}.npz"), x=x, text=text)
+
+    def _bury(self, rng, x, noise):
+        n = len(x)
+        x = x * np.exp(2j * np.pi * rng.uniform(-10, 10) * np.arange(n) / BB_FS)
+        power = np.percentile(np.abs(np.convolve(x, np.ones(10) / 10, "same")) ** 2, 85)
+        if noise and rng.random() < 0.5:
+            v = np.roll(noise[rng.integers(len(noise))], rng.integers(n))
+            v = v / (np.sqrt(np.mean(np.abs(v) ** 2)) + 1e-12)
+        else:
+            v = (rng.standard_normal(n) + 1j * rng.standard_normal(n)) / math.sqrt(2)
+        snr = rng.uniform(-13, -2)
+        return (x + v * math.sqrt(power * BB_FS / 2500 / 10 ** (snr / 10))).astype(np.complex64)
+
+    def _batch(self, rng, clips, noise, size):
+        pick = [clips[i] for i in rng.integers(len(clips), size=size)]
+        return torch.from_numpy(np.stack([self._bury(rng, x, noise) for x, _ in pick])), [l for _, l in pick]
+
+    def ready(self):
+        return self.new >= self.NEED and len(self.clips) >= self.NEED and self.tests
+
+    def practise(self):
+        with self.lock:
+            clips, tests, noise = list(self.clips), list(self.tests), list(self.noise)
+            self.new = 0
+        gpu = DEV.type == "cuda"
+        rng = np.random.default_rng()
+        fixed = np.random.default_rng(1)
+        sim = sim_batch(fixed, 64, -12, 0, 10)
+        real = self._batch(fixed, tests, noise, 48)
+
+        def measure(m):
+            m.eval()
+            with torch.no_grad():
+                return ctc_loss(m, *sim).item(), ctc_loss(m, *real).item()
+        s0, r0 = measure(self.model)
+        if self.ref is None:
+            self.ref = s0
+        m = copy.deepcopy(self.model)
+        opt = torch.optim.AdamW(m.parameters(), lr=2e-4)
+        steps, size = (300, 64) if gpu else (60, 16)
+        for i in range(steps):
+            if self.stop.is_set():
+                return
+            m.train()
+            for g in opt.param_groups:
+                g["lr"] = 2e-4 * (1 - i / steps) + 1e-5
+            loss = ctc_loss(m, *self._batch(rng, clips, noise, size)) \
+                + ctc_loss(m, *sim_batch(rng, size, -15, 0, 12))
+            opt.zero_grad(); loss.backward()
+            nn.utils.clip_grad_norm_(m.parameters(), 1.0)
+            opt.step()
+        s1, r1 = measure(m)
+        if r1 < 0.99 * r0 and s1 < 1.04 * self.ref:
+            backup(self.path)
+            save_model(m, self.path)
+            self.model = m
+            if self.decoder:
+                self.decoder.model = m
+            self.log(f"[learned from {len(clips)} clips: {1 - r1 / r0:.0%} better on held-back copy]")
+        else:
+            self.log(f"[practised on {len(clips)} clips: no improvement, kept the current model]")
+
+    def run(self):
+        while not self.stop.wait(1.0):
+            if self.ready():
+                self.practise()
+
+
+def backup(path):
+    if os.path.exists(path) and not os.path.exists(path + ".bak"):
+        shutil.copy(path, path + ".bak")
 
 
 def show(chars, threshold=0.7):
@@ -387,7 +561,7 @@ def read_wav(path):
 
 
 def make_decoder(a):
-    return Decoder(load_model(a.model), a.tone, a.low, a.high)
+    return Decoder(load_model(a.model), a.tone, a.low, a.high, a.delay)
 
 
 def cmd_decode(a):
@@ -397,6 +571,32 @@ def cmd_decode(a):
     if chars:
         print(f"[tone {d.tone:.0f} Hz, average confidence "
               f"{np.mean([p for _, _, p in chars]):.0%}]", file=sys.stderr)
+
+
+def cmd_gpu(a):
+    print("PyTorch", torch.__version__, "using",
+          torch.cuda.get_device_name(0) if DEV.type == "cuda" else "the CPU (no NVIDIA GPU available to PyTorch)")
+    model = load_model(a.model)
+    x = torch.zeros(4, 3000, dtype=torch.complex64) + torch.randn(4, 3000)
+    for _ in range(12):
+        t = time.time()
+        with torch.no_grad():
+            model(features(x.to(DEV))).cpu()
+        ms = (time.time() - t) * 1000
+    print(f"One reading takes {ms:.0f} ms; live decoding needs one every {Decoder.STEP * 1000:.0f} ms")
+
+
+def cmd_study(a):
+    lr = Learner(load_model(a.model), a.model, a.folder)
+    for w in a.wav:
+        d = Decoder(lr.model, a.tone, a.low, a.high, a.delay, lr)
+        lr.next_t = lr.next_noise = 0.0
+        d.feed(read_wav(w), final=True)
+        print(f"{w}: {len(lr.clips) + len(lr.tests)} clear clips and {len(lr.noise)} noise clips so far")
+    if len(lr.clips) < lr.NEED or not lr.tests:
+        sys.exit("Not enough clear copy yet; it needs about 2 minutes of clearly readable Morse.")
+    for _ in range(a.rounds):
+        lr.practise()
 
 
 def get_sounddevice():
@@ -412,30 +612,102 @@ def cmd_devices(a):
     print(get_sounddevice().query_devices())
 
 
+class Rig:
+    """Receive-only radio control through Hamlib's rigctld. It sends only the
+    frequency (F) and mode (M) commands and has no way to key the transmitter."""
+    def __init__(self, address, ranges, step, dwell):
+        host, _, port = address.partition(":")
+        try:
+            self.sock = socket.create_connection((host, int(port or 4532)), timeout=5)
+        except OSError as e:
+            sys.exit(f"Cannot reach rigctld at {address} ({e}). Start it first; see README.md.")
+        self.freqs = []
+        for part in ranges.split(","):
+            lo, hi = (round(float(v) * 1e6) for v in part.split("-"))
+            self.freqs += range(lo, hi + 1, step)
+        if not self.freqs:
+            sys.exit("--scan needs ranges in MHz, for example 7.000-7.050")
+        self.dwell, self.i, self.since, self.heard = dwell, -1, 0.0, 0.0
+        self.send("M CW 0", must=False)
+        self.next(0.0)
+
+    def send(self, cmd, must=True):
+        self.sock.sendall((cmd + "\n").encode())
+        reply = b""
+        while not reply.endswith(b"\n"):
+            got = self.sock.recv(256)
+            if not got:
+                raise OSError("rigctld closed the connection")
+            reply += got
+        if must and b"RPRT 0" not in reply:
+            print(f"\n[radio refused '{cmd}': {reply.decode(errors='replace').strip()}]")
+
+    def next(self, now):
+        self.i = (self.i + 1) % len(self.freqs)
+        self.send(f"F {self.freqs[self.i]}")
+        self.since = self.heard = now
+
+    def should_move(self, now, new, longest=180):
+        """Stay while confident letters keep coming, for up to three minutes."""
+        if sum(p >= 0.8 for c, _, p in new if c != " ") >= 1:
+            self.heard = now
+        return now - max(self.since, self.heard) > self.dwell or now - self.since > longest
+
+
 def cmd_listen(a):
     sd = get_sounddevice()
     d, q = make_decoder(a), queue.Queue()
+    learner = None
+    if a.learn:
+        learner = Learner(d.model, a.model, a.folder, lambda m: print(f"\n{m}", flush=True))
+        learner.decoder, d.learner = d, learner
+        threading.Thread(target=learner.run, daemon=True).start()
+    if a.rig and not a.scan:
+        sys.exit("--rig also needs --scan, for example --scan 7.000-7.050")
+    rig, now, skip = None, 0.0, 0
     dev = int(a.device) if a.device and a.device.isdigit() else a.device
     fs = int(sd.query_devices(dev, "input")["default_samplerate"])
     g = math.gcd(fs, AUDIO_FS)
     log = open(a.log, "a", encoding="utf-8") if a.log else None
     if log:
         log.write(time.strftime("\n--- %Y-%m-%d %H:%M:%S ---\n"))
-    print("Listening; text runs about 5 seconds behind. Ctrl+C stops.\n")
+    name = sd.query_devices(dev, "input").get("name", "default input")
+    print(f"Listening to {name} on {DEV}, about {a.delay + .5:.1f} seconds behind. Ctrl+C stops.\n")
+    quiet = 0
+    if a.rig:
+        rig = Rig(a.rig, a.scan, a.scan_step, a.dwell)
     shown, col = None, 0
     try:
-        with sd.InputStream(device=dev, samplerate=fs, channels=1, blocksize=fs,
+        with sd.InputStream(device=dev, samplerate=fs, channels=1, blocksize=fs // 4,
                             callback=lambda x, n, t, s: q.put(x[:, 0].copy())):
             while True:
                 try:
                     x = q.get(timeout=0.5)
                 except queue.Empty:
                     continue
+                quiet = quiet + 1 if np.abs(x).max() < 1e-4 else 0
+                if quiet == 40:
+                    print("\n[no sound is arriving: check the input, its level and microphone permission]")
+                now += len(x) / fs
+                if skip:                         # let the radio settle after tuning
+                    skip -= 1
+                    continue
                 new = d.feed(sps.resample_poly(x, AUDIO_FS // g, fs // g))
+                if rig and rig.should_move(now, new):
+                    rig.next(now)
+                    d.reset()
+                    shown, skip = None, 2
+                    while not q.empty():         # drop audio from the old frequency
+                        now += len(q.get()) / fs
+                    continue
                 if not new:
                     continue
                 if shown is None or abs(d.tone - shown) > 20:
-                    print(f"\n[{d.tone:.0f} Hz] ", end="")
+                    where = f"{rig.freqs[rig.i] / 1e6:.4f} MHz, " if rig else ""
+                    head = f"\n[{where}tone {d.tone:.0f} Hz] "
+                    print(head, end="")
+                    if log:
+                        log.write(head)
                     shown, col = d.tone, 0
                 s = show(new)
                 print(s, end="", flush=True)
@@ -447,6 +719,8 @@ def cmd_listen(a):
     except KeyboardInterrupt:
         print("\nStopped.")
     finally:
+        if learner:
+            learner.stop.set()
         if log:
             log.close()
 
@@ -524,9 +798,7 @@ def cmd_learn(a):
     print(f"Errors on your clip: {e0:.0%} -> {e1:.0%}   now reads: {own}")
     if s1 > s0 * 1.15:
         sys.exit("General performance got worse, so the change was NOT saved.")
-    if not os.path.exists(a.model + ".bak"):
-        import shutil
-        shutil.copy(a.model, a.model + ".bak")
+    backup(a.model)
     save_model(model, a.model)
     print(f"Saved. The original model is kept as {a.model}.bak")
 
@@ -543,10 +815,22 @@ def main():
             s.add_argument("--tone", type=float, help="fix the pitch in Hz instead of searching")
             s.add_argument("--low", type=float, default=300, help="search from this pitch")
             s.add_argument("--high", type=float, default=1200, help="search up to this pitch")
+            s.add_argument("--delay", type=float, default=2.0, help="seconds of look-ahead; more is more accurate")
         return s
     add("devices", cmd_devices)
+    add("gpu", cmd_gpu)
+    s = add("study", cmd_study, True)
+    s.add_argument("wav", nargs="+")
+    s.add_argument("--rounds", type=int, default=3)
+    s.add_argument("--folder", default=os.path.join(HERE, "heard"))
     s = add("listen", cmd_listen, True)
     s.add_argument("--device", help="input number or name from the devices command")
+    s.add_argument("--learn", action="store_true", help="keep learning from what it hears")
+    s.add_argument("--folder", default=os.path.join(HERE, "heard"), help="where learning clips are kept")
+    s.add_argument("--rig", help="address of Hamlib rigctld, usually localhost:4532")
+    s.add_argument("--scan", help="MHz ranges to search, such as 7.000-7.050,14.000-14.060")
+    s.add_argument("--scan-step", type=int, default=700, help="Hz between stops")
+    s.add_argument("--dwell", type=float, default=12, help="seconds without Morse before moving on")
     s.add_argument("--log", help="also append the text to this file")
     s = add("decode", cmd_decode, True)
     s.add_argument("wav")
@@ -564,6 +848,9 @@ def main():
     s.add_argument("--minutes", type=float, default=60)
     s.add_argument("--resume", action="store_true")
     s.add_argument("--lr", type=float)
+    s.add_argument("--batch", type=int)
+    s.add_argument("--workers", type=int)
+    s.add_argument("--hidden", type=int, default=144, help="network size for a fresh model; try 256 on a GPU")
     s.add_argument("--seed", type=int)
     a = p.parse_args()
     a.fn(a)
