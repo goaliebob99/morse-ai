@@ -4,6 +4,7 @@ morse_ai.py - neural-network Morse (CW) decoder for weak signals.
 
   python morse_ai.py gpu                           check whether the NVIDIA GPU is in use
   python morse_ai.py devices                       list audio inputs
+  python morse_ai.py levels                        find which input has the radio on it
   python morse_ai.py listen [--device N]           decode the microphone or radio input
   python morse_ai.py listen --learn                same, and keep learning from what it hears
   python morse_ai.py listen --learn --rig localhost:4532 --scan auto
@@ -629,6 +630,70 @@ def get_sounddevice():
     except (ImportError, OSError) as e:
         sys.exit(f"Live audio needs the sounddevice package ({e}).\n"
                  "Run: pip install sounddevice   (Linux also: sudo apt install libportaudio2)")
+
+
+class LoudestChannel:
+    """Mono from a multichannel input: follows whichever channel carries the sound."""
+    def __init__(self):
+        self.power = None
+
+    def __call__(self, x):
+        p = np.mean(x.astype(np.float64) ** 2, axis=0)
+        self.power = p if self.power is None else .9 * self.power + .1 * p
+        return x[:, int(self.power.argmax())].copy()
+
+
+def input_channels(info):
+    return max(1, min(8, int(info.get("max_input_channels", 1))))
+
+
+NO_SOUND = ("[no sound is arriving on this input. Run  python morse_ai.py levels  to see which input "
+            "has the radio on it. With Dante Via, leave this running and drag the radio onto Python in the Dante "
+            "Via window]")
+
+
+def cmd_levels(a):
+    """Listen briefly to every input and report the level, pitch and any Morse."""
+    sd = get_sounddevice()
+    apis = [h["name"] for h in sd.query_hostapis()]
+    every = [(i, d, apis[d["hostapi"]]) for i, d in enumerate(sd.query_devices()) if d["max_input_channels"] > 0]
+    # The same inputs repeat under each Windows sound system. MME opens most reliably.
+    todo = [e for e in every if a.all or "MME" not in apis or e[2] == "MME"]
+    model = load_model(a.model)
+    print(f"Checking {len(todo)} inputs, {a.seconds:g} seconds each. Have the radio on a CW signal.\n")
+    live = []
+    for i, info, api in todo:
+        fs = int(info["default_samplerate"])
+        n = input_channels(info)
+        parts = []
+        head = f"{i:4d}  {info['name'][:40]:40}  "
+        try:
+            with sd.InputStream(device=i, samplerate=fs, channels=n, blocksize=fs // 10,
+                                callback=lambda x, n, t, st, parts=parts: parts.append(x.copy())):
+                time.sleep(a.seconds)
+        except Exception as e:
+            print(head + "could not open: " + str(e).splitlines()[0][:60])
+            continue
+        x = np.concatenate(parts) if parts else np.zeros((1, n), np.float32)
+        peaks = np.abs(x).max(0)
+        ch = int(peaks.argmax())
+        if peaks[ch] < 1e-4:
+            print(head + "silent")
+            continue
+        g = math.gcd(fs, AUDIO_FS)
+        y = sps.resample_poly(x[:, ch], AUDIO_FS // g, fs // g).astype(np.float32)
+        tones = find_tones(y, 300, 1200, 1, 4) if len(y) > 4096 else []
+        text = show(Decoder(model).feed(y, final=True)).strip() if tones else ""
+        live.append((len(text), float(peaks[ch]), i, info["name"]))
+        print(head + f"SOUND {20 * np.log10(peaks[ch]):4.0f} dB, channel {ch + 1}"
+              + (f", tone {tones[0]:.0f} Hz" if tones else "") + (f", Morse: {text}" if text else ""), flush=True)
+    if not live:
+        print("\nEvery input is silent. Check the routing to this PC, and Windows Settings > Privacy & security > "
+              "Microphone > Let desktop apps access your microphone.")
+    else:
+        best = max(live)
+        print(f"\n{'Morse heard on' if best[0] else 'Loudest is'} {best[3]}. Try:  "
+              f"python morse_ai.py listen --device {best[2]} --window")
 
 
 def cmd_devices(a):
@@ -1412,8 +1477,9 @@ def audio_source(a, what):
     g = math.gcd(fs, AUDIO_FS)
     print(f"{what} {info.get('name', 'default input')} on {DEV}. Ctrl+C stops.\n")
     quiet = 0
-    with sd.InputStream(device=dev, samplerate=fs, channels=1, blocksize=fs // 4,
-                        callback=lambda x, n, t, s: q.put(x[:, 0].copy())):
+    mono = LoudestChannel()
+    with sd.InputStream(device=dev, samplerate=fs, channels=input_channels(info), blocksize=fs // 4,
+                        callback=lambda x, n, t, s: q.put(mono(x))):
         while True:
             try:
                 x = q.get(timeout=0.5)
@@ -1421,7 +1487,7 @@ def audio_source(a, what):
                 continue
             quiet = quiet + 1 if np.abs(x).max() < 1e-4 else 0
             if quiet == 40:
-                print("[no sound is arriving: check the input, its level and microphone permission]")
+                print(NO_SOUND)
             yield sps.resample_poly(x, AUDIO_FS // g, fs // g)
 
 
@@ -1612,8 +1678,10 @@ def cmd_listen(a):
         view.send("freq", mhz=rig.freq / 1e6)
     shown, col = None, 0
     try:
-        with sd.InputStream(device=dev, samplerate=fs, channels=1, blocksize=fs // 4,
-                            callback=lambda x, n, t, s: q.put(x[:, 0].copy())):
+        mono = LoudestChannel()
+        with sd.InputStream(device=dev, samplerate=fs, blocksize=fs // 4,
+                            channels=input_channels(sd.query_devices(dev, "input")),
+                            callback=lambda x, n, t, s: q.put(mono(x))):
             while True:
                 try:
                     x = q.get(timeout=0.5)
@@ -1621,7 +1689,7 @@ def cmd_listen(a):
                     continue
                 quiet = quiet + 1 if np.abs(x).max() < 1e-4 else 0
                 if quiet == 40:
-                    print("\n[no sound is arriving: check the input, its level and microphone permission]")
+                    print("\n" + NO_SOUND)
                 now += len(x) / fs
                 if skip:                         # let the radio settle after tuning
                     skip -= 1
@@ -1764,6 +1832,9 @@ def main():
         s.add_argument("--window", action="store_true", help="live waterfall and letters in your browser")
         s.add_argument("--window-port", type=int, default=8073)
     add("devices", cmd_devices)
+    s = add("levels", cmd_levels)
+    s.add_argument("--seconds", type=float, default=4)
+    s.add_argument("--all", action="store_true", help="try every Windows sound system, not just MME")
     add("gpu", cmd_gpu)
     add("bands", cmd_bands)
     s = add("contest", cmd_contest, True)
