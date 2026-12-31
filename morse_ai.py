@@ -11,6 +11,7 @@ morse_ai.py - neural-network Morse (CW) decoder for weak signals.
                                                    tune up and down the ham bands, learning
   python morse_ai.py contest --call K9SAT --n1mm   copy a contest alongside N1MM Logger+
   python morse_ai.py contests                      exchanges it understands: contests, POTA, clubs
+  python morse_ai.py classify "CQ DE PA75HV"       why a word is taken for a callsign, a grid or neither
   python morse_ai.py listen --window               watch letters appear on a live waterfall
                                                    (works with contest too)
   python morse_ai.py eartest                       your ears against the decoder, scored
@@ -27,13 +28,17 @@ morse_ai.py - neural-network Morse (CW) decoder for weak signals.
 Output: UPPERCASE = confident, lowercase = best guess, treat with suspicion.
 SNR figures are key-down signal power against noise in a 2500 Hz bandwidth.
 """
-import argparse, base64, copy, csv, glob, json, math, os, queue, re, shutil, socket, sys, zlib, threading, time
+import argparse, base64, copy, csv, glob, json, math, os, queue, re, shutil, socket, sqlite3, sys, zlib, threading, time
 import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from scipy import signal as sps
 from scipy.io import wavfile
+try:
+    from callsigns import RANK, SENSITIVITY, Classifier, Settings, Word, explain, headline, parse_call, parse_grid
+except ImportError:
+    sys.exit("callsigns.py is missing. Copy it into the same folder as morse_ai.py.")
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_MODEL = os.path.join(HERE, "morse_model.pt")
@@ -1135,15 +1140,16 @@ class WordSplitter:
         out = []
         for tok in text.split():
             up = tok.upper()
-            if CALL.fullmatch(up):
+            if is_call(up):
                 self.calls[up] = self.calls.get(up, 0) + 1
-            whole = CALL.fullmatch(up) and self.calls.get(up[:-1], 0) < 2 and "73" not in up
+            shape = parse_call(up)
+            whole = shape and shape.usual and self.calls.get(up[:-1], 0) < 2 and not re.search(r"^(TU|GL|GA|GE|GM)73|73(K|EE|TU)$", up)
             if len(up) >= 4 and (any(c.isdigit() for c in up) or up.startswith("CQ")) and not whole:
                 cuts = self.split(up)
                 if cuts:
                     out += [tok[a:b] for a, b in cuts]
                     for a, b in cuts:
-                        if CALL.fullmatch(up[a:b]):
+                        if is_call(up[a:b]):
                             self.calls[up[a:b]] = self.calls.get(up[a:b], 0) + 1
                     continue
             out.append(tok)
@@ -1152,13 +1158,13 @@ class WordSplitter:
     def split(self, w):
         best = [(0.0, None)] + [(1e9, None)] * len(w)
         for b in range(1, len(w) + 1):
-            for a in range(max(0, b - 9), b):
+            for a in range(b):
                 p = w[a:b]
                 if p in HAM_WORDS and len(p) > 1:
                     cost = 1.0
                 elif p in ("K", "R"):
                     cost = 0.8
-                elif CALL.fullmatch(p) and len(p) >= 4 and not re.search(r"5NN|599|CQ|POTA|73", p):
+                elif len(p) >= 4 and (q := parse_call(p)) and q.usual and len(q.digits) < 3 and not re.search(r"5NN|599|CQ|POTA|73", p):
                     cost = 1.0 if self.calls.get(p, 0) > 1 else 2.6 if re.search(r"(K|EE|TU|BK)$", p) else 1.6
                 elif re.fullmatch(r"[1-5][1-9N][1-9N]|73|72", p):
                     cost = 1.2
@@ -1513,7 +1519,12 @@ class MultiDecoder(Decoder):
         return sorted(out, key=lambda c: c[1])
 
 
-CALL = re.compile(r"(?:[A-Z0-9]{1,3}/)?(?:[A-Z]{1,2}[0-9]{1,2}|[0-9][A-Z][0-9]{1,2})[A-Z]{1,4}(?:/[A-Z0-9]{1,4})?")
+def is_call(t):
+    """True if the whole word is built like a callsign: ordinary, special event, 1x1, portable or compound."""
+    s = parse_call(t)
+    return bool(s and s.full and (s.usual or len(s.suffix) > 4 or s.parts))
+
+
 ENDERS = {"TU", "K", "KN", "BK", "R", "EE", "73", "DE", "QRZ", "TEST", "CQ", "AR", "SK", "ES", "GL"}
 
 
@@ -1527,15 +1538,16 @@ def uncut(tok):
 
 
 class CallBook:
-    """Re-reads doubtful callsigns with a list of active stations in mind, the way an
-    operator does. Every similar call is scored against the actual signal, so clear
-    copy of a station that is not on the list still wins."""
+    """Takes a second look at doubtful callsigns with a list of active stations in mind, the way
+    an operator does. Every similar call is scored against the actual signal. The answer is only
+    a suggestion beside the decoded word; it never replaces it."""
     LISTED = 5.0        # head start, in nats, for a call known to be active
 
     def __init__(self, calls):
-        self.calls = sorted({c for c in calls if 3 <= len(c) <= 10 and CALL.fullmatch(c)})
+        self.calls = sorted({c for c in calls if len(c) >= 3 and is_call(c)})
         self.set, self.recent = set(self.calls), {}
-        self.mat = np.zeros((len(self.calls), 10), np.uint8)
+        self.wide = max((len(c) for c in self.calls), default=0)
+        self.mat = np.zeros((len(self.calls), self.wide), np.uint8)
         for i, c in enumerate(self.calls):
             self.mat[i, :len(c)] = np.frombuffer(c.encode(), np.uint8)
         self.len = np.array([len(c) for c in self.calls], int)
@@ -1546,11 +1558,11 @@ class CallBook:
             return []
         t = text.encode()
         n = len(self.calls)
-        prev = np.tile(np.arange(11), (n, 1))    # distance from "" to each prefix
+        prev = np.tile(np.arange(self.wide + 1), (n, 1))    # distance from "" to each prefix
         for i, ch in enumerate(t, 1):
             cur = np.empty_like(prev)
             cur[:, 0] = i
-            for j in range(1, 11):
+            for j in range(1, self.wide + 1):
                 cur[:, j] = np.minimum(np.minimum(prev[:, j], cur[:, j - 1]) + 1,
                                        prev[:, j - 1] + (self.mat[:, j - 1] != ch))
             prev = cur
@@ -1584,7 +1596,7 @@ NUMERIC = [0, 1] + [C2I[c] for c in "0123456789TNA"]
 
 
 def refine(cs, track, book, numbers):
-    """Tokens [(text, confidence)] for one burst, re-reading calls and numbers."""
+    """One burst as Words: what was decoded, and beside it any better reading of a call or number."""
     toks, w = [], []                             # each: text, conf, start, end
     prev_end = cs[0][1] - 1.3
     for c, t, p in cs + [(" ", cs[-1][1] + .4, 1.0)]:
@@ -1595,7 +1607,7 @@ def refine(cs, track, book, numbers):
                 toks.append(["".join(x[0] for x in w), min(x[1] for x in w), prev_end, t])
             prev_end, w = t, []
     if not track or "lp" not in track:
-        return [(t[0], t[1]) for t in toks]
+        return [Word(t[0], t[1]) for t in toks]
     a, lp = track["lp"]
 
     def piece(t0, t1):
@@ -1609,17 +1621,20 @@ def refine(cs, track, book, numbers):
     toks = split
 
     def plain(t):
-        return t in ENDERS or t in WORDS or re.fullmatch(r"5NN|599|[0-9TNA]{1,4}", t)
+        return t in ENDERS or t in WORDS or re.fullmatch(r"5NN|599", t) or (
+            re.fullmatch(r"[0-9TNA]{1,4}", t) and not is_call(t))     # 9A1A and N1A are callsigns too
     out, i, after_report = [], 0, False
     while i < len(toks):
         text, conf, t0, t1 = toks[i]
-        if len(text) == 3 and conf < .9 and edit_distance(text, "5NN") == 1 and not CALL.fullmatch(text):
+        heard, hconf = text, conf
+        if len(text) == 3 and conf < .9 and edit_distance(text, "5NN") == 1 and not is_call(text):
             text = "5NN"
         m = re.fullmatch(r"[^N]{0,2}N{1,2}([0-9T]{2,4})", text)
         if m and numbers and conf < .9 and not after_report:         # "nN03" is a clipped 5NN 03
-            out.append(("5NN", conf))
-            text, after_report = m.group(1), False
-        if after_report and numbers and text not in ENDERS and not (CALL.fullmatch(text) and conf > .9):
+            out.append(Word(text[:-len(m.group(1))], conf, "5NN", conf))
+            text = heard = m.group(1)
+            after_report = False
+        if after_report and numbers and text not in ENDERS and not (is_call(text) and conf > .6):
             x = piece(t0 + .1, t1)               # clear of the last N of 5NN
             if x is not None:
                 y = torch.full_like(x, -30.0)
@@ -1635,6 +1650,7 @@ def refine(cs, track, book, numbers):
                 if x is not None:                # a call broken in two by static
                     got, p, listed = book.read(x, text + toks[i + 1][0])
                     if listed and p > .8:
+                        heard, hconf = text + " " + toks[i + 1][0], min(conf, toks[i + 1][1])
                         best, i = (got, p), i + 1
             if best is None and (re.search(r"[0-9]", text) or conf < .9):
                 x = piece(t0, t1)
@@ -1644,10 +1660,11 @@ def refine(cs, track, book, numbers):
                         best = (got, p)
                     elif got == text:
                         best = (text, min(conf, p))
+                        hconf = min(conf, p)
             if best:
                 text, conf = best
         after_report = text in ("5NN", "599") or (after_report and bool(re.search(r"[0-9]", text)))
-        out.append((text, conf))
+        out.append(Word(heard, hconf, text, conf) if text != heard else Word(heard, conf))
         i += 1
     return out
 
@@ -1748,85 +1765,6 @@ class Contest:
         near = [k for k in self.known if abs(len(k) - len(call)) < 2 and edit_distance(k, call) == 1]
         return "  not in call list" + (f", maybe {' or '.join(sorted(near)[:3])}" if near else "")
 
-    def over(self, tokens, now, band="", pitch=0):
-        """tokens: [(text, confidence)]. Returns a list of events."""
-        ev, i = [], 0
-        if self.to_me and self.prev == "them":
-            # Beside N1MM your own sending may not be audible, so a call only marks a report as
-            # yours when both came in one burst ("K1ABC 5NN 05"), not "K1ABC" ... "5NN 14".
-            self.prev = None
-        # The rest of a report that arrived in two bursts, "5NN" then "15".
-        if self.pending and tokens and abs(pitch - self.pending[3]) < 20:
-            t, c = tokens[0]
-            if re.fullmatch(r"[A0-9TNO]{1,4}", t) and re.search(r"[0-9]|TT", uncut(t)):
-                if uncut(t) != self.theirs.split(" ")[-1]:
-                    split = len(uncut(t)) == 1 or len(self.theirs.split(" ")[-1]) == 1
-                    whole = not self.theirs          # nothing had arrived yet, so no guesswork
-                    self.theirs = (self.theirs + ("" if split else " ") + uncut(t)).strip()
-                    self.pending = (now, band, min(c, self.pending[2], 1 if whole else .7), pitch)
-                    ev.append(("exchange", self.call, self.theirs, c))
-                tokens = tokens[1:]
-        toks = []
-        for t, c in tokens:                      # a missed word space: split K1ABC5NN / 5NN05
-            m = re.fullmatch(r"(.*?)(5NN|599|5N9|59N)(.*)", t)
-            if m and not CALL.fullmatch(t):
-                toks += [(p, c) for p in m.groups() if p]
-            else:
-                toks.append((t, c))
-        while i < len(toks):
-            t, c = toks[i]
-            i += 1
-            if CALL.fullmatch(t):
-                if self.is_me(t, c):
-                    self.saw_me, self.prev = now, "me"
-                    continue
-                if t != self.call:
-                    same = self.call and not self.theirs and edit_distance(t, self.call) <= 2
-                    if same and c <= self.conf:
-                        self.prev = "them"       # probably a worse copy of the same call
-                        continue
-                    keep = (self.mine, self.last_from) if same else (None, None)
-                    ev += self.settle(now, True)
-                    self.reset(t, c)
-                    self.mine, self.last_from = keep
-                    ev.append(("call", t, c, (t, band) in self.worked, self.hint(t, c)))
-                else:
-                    self.conf = max(self.conf, c)
-                self.prev = "them"
-            elif t in ("5NN", "599", "5N9", "59N"):
-                got, cs = [], [c]
-                while i < len(toks) and toks[i][0] not in ENDERS and not CALL.fullmatch(toks[i][0]) \
-                        and toks[i][0] not in ("5NN", "599") and len(got) < 3:
-                    u = uncut(toks[i][0])
-                    if not got or u != got[-1]:
-                        got.append(u)
-                    cs.append(toks[i][1])
-                    i += 1
-                who = {"them": "me", "me": "them"}.get(self.prev)
-                if who is None:
-                    who = {"me": "them", "them": "me"}.get(self.last_from)
-                if who is None and self.to_me:
-                    who = "them"
-                self.prev = "report"
-                if not self.call or not who:
-                    continue
-                text = " ".join(got)
-                self.last_from = who
-                if who == "me":
-                    self.mine = text
-                else:
-                    self.theirs = text
-                    ev.append(("exchange", self.call, text, min(cs + [0.7] * (len(text) == 1))))
-                if self.theirs is not None and self.mine is not None and not self.logged \
-                        and not self.pending and now - self.saw_me < 120:
-                    self.pending = (now, band, min(cs), pitch)
-            else:
-                if t in ("CQ", "QRZ"):
-                    ev += self.settle(now, True)
-                    self.reset(None)
-                self.prev = "word" if t != "DE" else self.prev
-        return ev
-
 
 # -------------------------------------------------------------------- contest exchanges
 STATES = set("AL AK AZ AR CA CO CT DE FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO MT NE NV NH NJ NM NY NC ND OH OK "
@@ -1875,6 +1813,11 @@ CONTESTS = {
     "nasprint": ("North American Sprint", "nr name spc", "NA"),
     "rac": ("RAC Canada Day and Winter", "rst spc|nr", "RAC"),
     "stewperry": ("Stew Perry Topband", "grid", "SP"),
+    "arrlvhf": ("ARRL VHF and UHF contests", "rst? grid", "VHF"),
+    "cqvhf": ("CQ World Wide VHF", "rst? grid", "CQVHF"),
+    "euvhf": ("European VHF and UHF contests", "rst nr grid", ""),
+    "eme": ("Moonbounce (EME)", "rst grid?", "EME"),
+    "satellite": ("Satellite contacts", "rst? grid?", "SAT"),
     "10-10": ("10-10 International", "name mbr spc", ""),
     "classic": ("Classic Exchange", "name rst spc", "CX"),
     # CQ magazine
@@ -1957,7 +1900,7 @@ def fits(kind, t):
     if kind == "prec":
         return t if t in ("Q", "A", "B", "U", "M", "S") else None
     if kind == "grid":
-        return t if re.fullmatch(r"[A-R]{2}[0-9TN]{2}([A-X]{2})?", t) else None
+        return parse_grid(t)
     if kind == "cty":
         return t if re.fullmatch(r"[A-Z]{3,5}", t) and t not in FLUFF and t not in ENDERS else None
     if kind == "code":
@@ -1971,6 +1914,7 @@ class Format:
         self.title, self.spec, self.tags = CONTESTS[key]
         self.parts = [(p.rstrip("?").split("|"), p.endswith("?")) for p in self.spec.split()]
         self.need = sum(not o for _, o in self.parts)
+        self.kinds = {k for ks, _ in self.parts for k in ks}
 
     def take(self, toks):
         """Read one exchange from the front of toks [(text, conf)]. Returns (fields, conf, missing, used)."""
@@ -2011,10 +1955,16 @@ def show_fields(got):
 class ContestX(Contest):
     """Follows any contest in the table, and whoever else is working on the frequency. Someone
     addressed by callsign is being sent the exchange; the next exchange is their reply."""
-    def __init__(self, mycall, key="auto", sent="", known=(), worked=(), to_me=False, history=None):
+    def __init__(self, mycall, key="auto", sent="", known=(), worked=(), to_me=False, history=None, engine=None):
         super().__init__(mycall, sent, known, worked, to_me)
         self.auto = key == "auto"
         self.fmt = Format("ragchew" if self.auto else key)
+        if engine is None:
+            engine = Classifier()
+            engine.db.calls |= self.known
+        self.engine = engine                     # decides which words are callsigns
+        engine.db.watch.add(self.my)
+        engine.expect = self.fmt.kinds
         self.by_tag = {}
         for k, (_, _, tags) in CONTESTS.items():
             for t in tags.split():
@@ -2048,15 +1998,8 @@ class ContestX(Contest):
         return conf, ""
 
     def over(self, tokens, now, band="", pitch=0):
-        ev, toks = [], []
-        for t, c in tokens:
-            m = re.fullmatch(r"(.*?)(5NN|599)(.*)", t)
-            if m and not CALL.fullmatch(t) and t not in ("5NN", "599"):
-                toks += [(p, c) for p in m.groups() if p]
-            elif re.fullmatch(r"TU[A-Z0-9/]{3,}", t) and (CALL.fullmatch(t[2:]) and not CALL.fullmatch(t)):
-                toks += [("TU", c), (t[2:], c)]
-            else:
-                toks.append((t, c))
+        ev, seen = [], self.engine.feed(tokens, now, pitch)
+        toks = [self.best(x) for x in seen]
         words = [t for t, _ in toks]
         if self.auto:
             for i, w in enumerate(words):
@@ -2071,6 +2014,9 @@ class ContestX(Contest):
                 if key and key != self.fmt.key:
                     self.fmt = Format(key)
                     ev.append(("contest", self.fmt.title))
+                    self.engine.expect = self.fmt.kinds
+                    for tr in self.engine.tracks:        # words already heard, seen in a new light
+                        self.engine.judge(tr)
         if now - self.runner_at > 180:
             self.runner = self.partner = None
         tags = set(self.fmt.tags.split()) | {"TEST", "CQ", "QRZ", "CWT", "SST", "MST"}
@@ -2078,16 +2024,17 @@ class ContestX(Contest):
         # cut the burst into: callsign (or none), then what was said after it
         segs, cq, tu, sender = [[None, 1.0, [], False, False]], False, False, None
         inside = any(k == "check" for ks, _ in self.fmt.parts for k in ks)      # Sweepstakes: their call is in it
-        grids = any("grid" in ks for ks, _ in self.fmt.parts)
         for i, (t, c) in enumerate(toks):
             if t in ("CQ", "QRZ", "TEST"):
                 cq = True
             elif t in ("TU", "R", "TNX"):
                 tu = True
-            if CALL.fullmatch(t) and not (grids and fits("grid", t)) and digits(t) is None and not (
-                    self.fmt.key in ("fieldday", "wfd") and fits("fd", t)):
-                if t not in (self.runner, self.my) and c < .9:       # a worse copy of a call we already have
-                    t = next((k for k in (self.runner, self.my) if k and edit_distance(t, k) == 1), t)
+            if self.is_station(seen[i]):
+                if t not in (self.runner, self.my) and c < .9 and not self.engine.known(t):
+                    same = next((k for k in (self.runner, self.my) if k and edit_distance(t, k) == 1), None)
+                    if same:                     # a worse copy of a call we already have
+                        ev.append(("note", f"{t} taken as {same}"))
+                        t = same
                 if i and toks[i - 1][0] == "DE" and segs[-1][0] and not cq:
                     sender = t                   # "KD2HE DE W3MWR ...": W3MWR is talking to KD2HE
                 elif inside and segs[-1][0] and t != segs[-1][0] and len(segs[-1][2]) >= 2:
@@ -2139,6 +2086,26 @@ class ContestX(Contest):
                 self.reply(ev, got, xc, missing, now, band)
         return ev
 
+    def best(self, x):
+        """The word to follow the contact by: the decoded one, or the second look at it. A call
+        that has never been decoded letter for letter stays marked as unsure."""
+        if not x.reading:
+            return x.text, x.conf
+        exact = x.reading in self.engine.earlier or any(q.text == x.reading for tr in self.engine.tracks for q in tr["seen"])
+        return x.reading, x.rconf if exact or not is_call(x.reading) else min(x.rconf, .85)
+
+    def sure(self, call):
+        r = self.engine.result(call)
+        return bool(r and r.level == "confirmed")
+
+    def is_station(self, x):
+        if x.reading:
+            return is_call(x.reading)
+        return x.label == "call" and x.shape.full and x.call_p >= .2
+
+    def is_me(self, tok, conf):
+        return super().is_me(tok, conf) and (tok == self.my or tok not in self.engine.earlier)
+
     def reset(self, call, conf=0.0):
         super().reset(call, conf)
         if call is None and hasattr(self, "fmt"):       # retuned, or logged in N1MM
@@ -2160,7 +2127,7 @@ class ContestX(Contest):
         self.conf = max(conf, self.conf, .95 if self.seen[call] >= 3 else 0)
         if dupe:
             self.say(now, "ALREADY WORKED", f"{call} is in your log. Find another station.", "wait")
-        elif self.conf >= .9 and self.seen[call] >= 2:
+        elif self.sure(call) or (self.conf >= .9 and self.seen[call] >= 2):
             self.say(now, "SEND YOUR CALL", f"{call} is calling CQ. Check that N1MM shows {call}, then press F4.", "go")
         else:
             self.say(now, "WAIT", f"Probably {call}. Waiting to hear it again to be sure.", "check")
@@ -2363,14 +2330,27 @@ main.solo .txt{font-size:26px}
 #sent{font:24px/1.3 Consolas,"DejaVu Sans Mono",monospace}
 #note{color:var(--dim)}#note.warn{color:var(--warn);font-weight:600}
 #hist div{padding:3px 0;overflow-wrap:anywhere}#hist .hz{margin-right:10px}
+#board{margin-bottom:14px}#board h3{font-size:13px;font-weight:600;margin:10px 0 4px}#board h3 i{font-style:normal;color:var(--dim);font-weight:400}
+#board details{border-left:3px solid var(--k);padding:2px 0 2px 22px;margin:3px 0}#board summary{cursor:pointer;list-style-position:outside}
+#board summary b{font:600 18px/1.3 Consolas,"DejaVu Sans Mono",monospace;color:var(--k);margin-right:10px}#board summary span{color:var(--dim)}
+#board .confirmed{--k:#6fd3a8}#board .probable{--k:#f2b84b}#board .candidate{--k:#a9b4bf}#board .grid{--k:#7db7ff}
+#board .candidate b{font-weight:400}#board table{border-spacing:0;font-size:14px;margin:4px 0 6px}#board td{padding:1px 12px 1px 0;vertical-align:top}
+#board td:first-child{text-align:right;font-variant-numeric:tabular-nums}#board caption{text-align:left;color:var(--dim);padding-top:4px}
+#sens{color:var(--dim)}#sens[hidden]{display:none}select{background:var(--panel);color:var(--text);border:1px solid var(--line);font:inherit;padding:3px 6px}
 #hist .heard{color:var(--dim)}#hist .ev{color:var(--call)}#hist .info{color:var(--dim)}
 </style></head><body>
 <header><span id="freq"></span><span id="status">Connecting</span>
+<label id="sens" hidden>Callsign sensitivity <select id="sel"><option value="aggressive">Aggressive</option><option value="balanced">Balanced</option><option value="strict">Strict</option></select></label>
 <span id="lev">Audio level <span id="bar"><span id="fill" style="display:block"></span></span><span id="lvtxt"></span></span></header>
 <div id="fall"><canvas id="w"></canvas><canvas id="o"></canvas></div>
 <div id="do" hidden><b id="dh"></b><span id="dd"></span></div>
 <main id="m"><section><h2>Copying now</h2><div id="sigs"></div></section>
 <section id="right"><div id="card"><h2>Station</h2><div id="who">&nbsp;</div><div id="sent"></div><div id="note"></div></div>
+<div id="board" hidden><h2>Callsigns and grids. Select one to see why.</h2>
+<div class="confirmed"><h3>Confirmed <i></i></h3><div id="b_confirmed"></div></div>
+<div class="probable"><h3>Probable <i></i></h3><div id="b_probable"></div></div>
+<div class="candidate"><h3>Unconfirmed <i></i></h3><div id="b_candidate"></div></div>
+<div class="grid"><h3>Grid locators <i></i></h3><div id="b_grid"></div></div></div>
 <h2>Finished lines</h2><div id="hist"></div></section></main>
 <script>
 const $=i=>document.getElementById(i),W=$('w'),O=$('o'),wc=W.getContext('2d'),oc=O.getContext('2d');
@@ -2406,20 +2386,33 @@ function live(m){for(const l of m.chars){const s=sig(l[3]);const last=s.chars[s.
   if(run)span(s.tx,run,cl);if(s.g.length)span(s.tx,s.g.join(''),'g')}}
 function hist(cls,parts){const d=document.createElement('div');if(cls)d.className=cls;parts.forEach(p=>span(d,p[0],p[1]));$('hist').prepend(d);while($('hist').children.length>200)$('hist').lastChild.remove()}
 function note(t,w){$('note').textContent=t;$('note').className=w?'warn':''}
+const items=new Map();
+function table(d,cap,rows){const t=document.createElement('table'),c=t.createCaption();c.textContent=cap;for(const [v,w] of rows){const r=t.insertRow();r.insertCell().textContent=(v>0?'+':v<0?'\u2212':'')+Math.abs(v).toFixed(1);r.insertCell().textContent=w}d.append(t)}
+function tally(){for(const k of ['confirmed','probable','candidate','grid']){const b=$('b_'+k);b.parentNode.hidden=!b.children.length;b.previousElementSibling.querySelector('i').textContent=b.children.length}$('board').hidden=!items.size}
+function verdict(m){const key=m.what+m.text,old=items.get(key);if(m.level=='withdrawn'||!m.shown){if(old){old.remove();items.delete(key)}return tally()}
+ const d=old||document.createElement('details'),box=$('b_'+(m.what=='grid'?'grid':m.level));d.textContent='';
+ const s=document.createElement('summary'),pc=Math.min(99,Math.round(m.p*100))+'%';span(s,m.text).outerHTML='<b></b>';s.firstChild.textContent=m.text;
+ let t=pc+(m.what=='grid'?(m.level=='candidate'?', unconfirmed':''):(m.role?', '+m.role:'')+', heard '+m.count+(m.count==1?' time':' times'));
+ if(m.partial)t+=', incomplete';if(m.part_of)t+=', maybe '+m.part_of;if(m.ambiguous)t+=', call or grid';span(s,t);d.append(s);
+ table(d,'As a '+(m.what=='grid'?'grid locator ':'callsign ')+pc,m.evidence);if(m.rival.length)table(d,'As a '+(m.what=='grid'?'callsign ':'grid locator ')+Math.round(m.other*100)+'%',m.rival);
+ if(m.raw!=m.text)table(d,'Decoded as '+m.raw,[]);
+ if(!old||old.parentNode!=box)box.prepend(d);items.set(key,d);while(box.children.length>40){const z=box.lastChild;for(const [k,v] of items)if(v==z)items.delete(k);z.remove()}tally()}
+$('sel').onchange=e=>fetch('/sensitivity',{method:'POST',headers:{'Content-Type':'text/plain'},body:e.target.value}).catch(()=>{});
 const on={
- hello(m){lo=m.lo;hi=m.hi;bins=m.bins;me=m.call;$('m').className=m.contest?'':m.single?'solo':'multi';$('hist').textContent='';$('sigs').textContent='';sigs=[];letters=[];ahead=[];$('status').textContent=m.source;$('status').className=''},
+ verdict,sensitivity(m){$('sel').value=m.level},
+ hello(m){items.forEach(d=>d.remove());items.clear();tally();$('sens').hidden=!m.sensitivity;if(m.sensitivity)$('sel').value=m.sensitivity;lo=m.lo;hi=m.hi;bins=m.bins;me=m.call;$('m').className=m.contest?'':m.single?'solo':'multi';$('hist').textContent='';$('sigs').textContent='';sigs=[];letters=[];ahead=[];$('status').textContent=m.source;$('status').className=''},
  block(m){tEnd=m.t;const b=atob(m.rows);for(let i=0;i<b.length;i+=bins)rows.push(Uint8Array.from(b.slice(i,i+bins),c=>c.charCodeAt(0)));
   if(!drawn||drawn>m.t)drawn=m.t;ahead=m.ahead;letters.push(...m.chars.filter(c=>c[0]!=' '));live(m);
   $('fill').style.width=Math.max(0,Math.min(100,(m.level+60)/60*100))+'%';const clip=m.level>-1,none=m.level<-75;
   $('fill').style.background=clip?'var(--warn)':'';$('lvtxt').textContent=clip?'too loud':none?'no sound':''},
- line(m){hist('',[[m.time,'hz'],[m.hz+' Hz','hz'],[m.text],...(m.heard?[['   heard '+m.heard,'heard']]:[])])},
+ line(m){hist('',[[m.time,'hz'],[m.hz+' Hz','hz'],[m.text],...(m.heard?[['   '+m.heard,'heard']]:[])])},
  call(m){$('who').textContent=m.call;$('sent').textContent='';note(Math.round(m.conf*100)+'% sure'+(m.dupe?', worked before':'')+(m.hint?', '+m.hint:''),m.dupe||m.conf<.9)},
  exchange(m){$('who').textContent=m.call;$('sent').textContent=m.got||'?';note(m.got?Math.round(m.conf*100)+'% sure':'exchange missed',!m.got||m.conf<.9)},
  clear(){$('who').textContent='\u00a0';$('sent').textContent='';note('')},
  logged(m){hist('ev',[[m.text]])},info(m){hist('info',[[m.text]])},
  do(m){$('do').hidden=false;$('do').className=m.level;$('dh').textContent=m.head;$('dd').textContent=m.detail},
  freq(m){$('freq').textContent=m.mhz.toFixed(4)+' MHz'},
- retune(){sigs.forEach(s=>s.el.remove());sigs=[];ahead=[];letters=[]}};
+ retune(){for(const [k,d] of items)if(d.parentNode.id!='b_confirmed'){d.remove();items.delete(k)}tally();sigs.forEach(s=>s.el.remove());sigs=[];ahead=[];letters=[]}};
 const es=new EventSource('/events');es.onmessage=e=>{const m=JSON.parse(e.data);on[m.kind](m)};
 es.onerror=()=>{$('status').textContent='Decoder stopped. This page reconnects when it runs again.';$('status').className='bad'};
 </script></body></html>
@@ -2440,7 +2433,8 @@ class LiveView:
         self.lock, self.clients, self.past = threading.Lock(), [], []
         self.hello = dict(kind="hello", lo=a.low, hi=a.high, bins=len(self.pick), source=source,
                           contest=contest, single=single, call=getattr(a, "call", "").upper())
-        self.mhz = None
+        self.mhz, self.want, self.board = None, None, {}
+        self.hello["sensitivity"] = a.engine.set.name if getattr(a, "engine", None) else ""
         view = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -2466,9 +2460,9 @@ class LiveView:
                     return
                 self.send_header("Content-Type", "text/event-stream")
                 self.end_headers()
-                q = queue.Queue(400)
+                q = queue.Queue(1000)
                 with view.lock:
-                    for m in [view.hello] + ([view.mhz] if view.mhz else []) + view.past:
+                    for m in [view.hello] + ([view.mhz] if view.mhz else []) + view.past + list(view.board.values()):
                         q.put_nowait(json.dumps(m))
                     view.clients.append(q)
                 try:
@@ -2484,6 +2478,21 @@ class LiveView:
                     with view.lock:
                         if q in view.clients:
                             view.clients.remove(q)
+
+            def do_POST(self):
+                """The sensitivity menu. Only this page may use it."""
+                host = self.headers.get("Host", "")
+                self.close_connection = True
+                n = self.headers.get("Content-Length", "")
+                if host.rsplit(":", 1)[0] not in ("127.0.0.1", "localhost") or self.path != "/sensitivity" \
+                        or self.headers.get("Origin") != f"http://{host}" or not n.isdigit() or int(n) > 100:
+                    return self.send_error(404)
+                level = self.rfile.read(int(n)).decode("ascii", "ignore")
+                if level not in SENSITIVITY:
+                    return self.send_error(400)
+                view.want = level                # taken up by the main loop
+                self.send_response(204)
+                self.end_headers()
 
         class Server(http.server.ThreadingHTTPServer):
             daemon_threads = True
@@ -2510,6 +2519,14 @@ class LiveView:
         with self.lock:
             if kind == "freq":
                 self.mhz = m
+            elif kind == "verdict":
+                self.board.pop((m["what"], m["text"]), None)
+                if m["level"] != "withdrawn":
+                    self.board[m["what"], m["text"]] = m
+                while len(self.board) > 200:
+                    self.board.pop(next(iter(self.board)))
+            elif kind == "retune":
+                self.board = {k: v for k, v in self.board.items() if v["level"] == "confirmed" and v["what"] == "call"}
             elif keep:
                 self.past = (self.past + [m])[-60:]
             for q in list(self.clients):
@@ -2571,21 +2588,100 @@ def audio_source(a, what):
             yield sps.resample_poly(x, AUDIO_FS // g, fs // g)
 
 
+def make_engine(a, calls=()):
+    """The callsign judge, with every list that can be found."""
+    try:
+        engine = Classifier(Settings(a.sensitivity, a.config))
+        db = engine.db
+        if os.path.isdir(a.lists):
+            db.add_folder(a.lists)
+        for p in calls:
+            db.add_calls(p)
+        for p in a.patterns or ():
+            db.add_patterns(p)
+        for p in a.watch or ():
+            db.add_watch(p)
+    except (OSError, ValueError, sqlite3.DatabaseError) as e:
+        sys.exit(f"Callsign lists: {e}")
+    print(f"Callsign sensitivity: {engine.set.name}. Lists: {'; '.join(db.sources) or 'none, so calls are judged by context and repeats'}")
+    return engine
+
+
+class Judge:
+    """Shows the callsign verdicts, and keeps the untouched text and the spots on file."""
+    def __init__(self, a, engine, view=None):
+        self.engine, self.view, self.why = engine, view, a.explain
+        self.raw = open(a.raw, "a", encoding="utf-8") if a.raw else None
+        self.spot = open(a.spots, "a", encoding="utf-8") if a.spots else None
+        self.spotted = {}
+
+    def heard(self, cs, hz, mhz=0.0, note=""):
+        """Every burst exactly as decoded, including those left off the screen."""
+        if self.raw:
+            self.raw.write(json.dumps(dict(time=time.strftime("%Y-%m-%d %H:%M:%S"), hz=round(hz), mhz=round(mhz, 5),
+                                           text="".join(c for c, _, _ in cs), sure=[round(float(p), 2) for _, _, p in cs],
+                                           **({"note": note} if note else {}))) + "\n")
+            self.raw.flush()
+
+    def show(self, mhz=0.0):
+        if self.view and self.view.want:
+            self.engine.choose(self.view.want)
+            self.view.send("sensitivity", False, level=self.view.want)
+            self.view.hello["sensitivity"], self.view.want = self.view.want, None
+            print(f"      Callsign sensitivity: {self.engine.set.name}")
+        for r in self.engine.changes():
+            if self.view:
+                best = self.engine.result(r.text, r.kind)        # the strongest copy, if heard on two pitches
+                d = (best or r).as_dict()
+                d["what"] = d.pop("kind")
+                self.view.send("verdict", False, **d)
+            if r.quiet or not r.shown or (r.level == "withdrawn" and r.was == "candidate"):
+                continue
+            print(f"      {headline(r)}", flush=True)
+            if self.why:
+                print(explain(r, "        "))
+        for r in self.engine.spots() if self.spot else ():
+            key = r.text, round(mhz * 1000)      # once per station and frequency in ten minutes, as skimmers do
+            if time.time() - self.spotted.get(key, -1e9) > 600:
+                self.spotted[key] = time.time()
+                self.spot.write(f"{time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime())}Z,{r.text},{mhz * 1000:.1f},{r.pitch:.0f},{r.p:.3f}\n")
+                self.spot.flush()
+
+    def close(self):
+        for f in (self.raw, self.spot):
+            if f:
+                f.close()
+
+
+def cmd_classify(a):
+    """Try the callsign rules on typed text. Each part in quotes is one burst of sending."""
+    if a.contest and a.contest not in CONTESTS:
+        sys.exit(f"Don't know '{a.contest}'. Run  python morse_ai.py contests  to see the list.")
+    engine = make_engine(a, a.calls or ())
+    engine.expect = Format(a.contest).kinds if a.contest else set()
+    for i, text in enumerate(a.text):
+        engine.feed([(w.upper(), .5 if re.search(r"[a-z]", w) else .95) for w in text.split()], i * 4.0)
+        print(f"\nDecoded: {text}")
+    for r in sorted(engine.results.values(), key=lambda r: (r.kind, -RANK[r.level], -r.p)):
+        print(f"{headline(r)}\n{explain(r)}")
+
+
 def cmd_contest(a):
-    if not CALL.fullmatch(a.call.upper()):
+    if not is_call(a.call.upper()):
         sys.exit(f"'{a.call}' does not look like a callsign.")
     known, path = (), a.calls or find_call_list()
     if path:
-        with open(path, encoding="utf-8", errors="ignore") as f:
-            known = {l.strip().upper() for l in f if l.strip() and l[0] != "#"}
-    book = CallBook(known) if known else None
-    print(f"Call list: {len(book.calls)} stations from {path}" if book else
-          "No call list found. Accuracy on weak callsigns is much better with one: use --calls MASTER.SCP")
+        known = path if isinstance(path, list) else [path]
+    a.engine = engine = make_engine(a, known)
+    known = engine.db.calls
+    book = CallBook(known | engine.db.watch) if known else None
+    if not book:
+        print("No call list found. Accuracy on weak callsigns is much better with one: use --calls MASTER.SCP")
     log = None if a.n1mm else ContestLog(a.log, a.call)      # N1MM keeps the log itself
     if a.contest != "auto" and a.contest not in CONTESTS:
         sys.exit(f"Don't know '{a.contest}'. Run  python morse_ai.py contests  to see the list.")
     c = ContestX(a.call, a.contest, a.sent, known, log.worked if log else (), a.n1mm,
-                 load_history(a.history) if a.history else None)
+                 load_history(a.history) if a.history else None, engine)
     print(f"Exchange: {c.fmt.title if a.contest != 'auto' else 'chosen by what follows CQ (or use --contest)'}"
           + (f", {len(c.history)} stations in the call history" if a.history else ""))
     if book:
@@ -2600,6 +2696,7 @@ def cmd_contest(a):
     mhz, said, clear = 0.0, None, {}
     view = LiveView(a, f"{a.call.upper()} contest mode" + (f", replaying {os.path.basename(a.wav)}" if a.wav else ""),
                     True) if a.window else None
+    judge = Judge(a, engine, view)
     if view and DEV.type == "cuda":
         d.STEP = 0.25
 
@@ -2618,7 +2715,9 @@ def cmd_contest(a):
                 d.reset()
                 d.tracks, overs.open = [], {}
                 c.reset(None)
-            elif e[0] == "lookup" and CALL.fullmatch(e[1]):
+                engine.retune()
+            elif e[0] == "lookup" and is_call(e[1]):
+                engine.enter(e[1])
                 if book:
                     book.recent[e[1]] = 1
                 if c.call != e[1]:
@@ -2633,6 +2732,10 @@ def cmd_contest(a):
     def report(events, mhz):
         nonlocal total
         for e in events:
+            if e[0] == "note":
+                print(f"      ... {e[1]}")
+                tell("info", text=e[1])
+                continue
             if e[0] == "contest":
                 print(f"      === {e[1]}")
                 tell("info", text=f"Now reading: {e[1]}")
@@ -2679,25 +2782,26 @@ def cmd_contest(a):
                 view.block(x, d, new)
             heard = overs.add(new, d.done)
             for f, cs, text in heard:
+                judge.heard(cs, f, mhz)
                 if len(text) < 2 and not c.pending:
                     continue
                 track = next((k for k in d.tracks if k["f"] == f), None)
-                if book:                         # heard clearly twice: it is real, listed or not
+                if book:                         # confirmed on the air: it is real, listed or not
+                    book.recent.update({w: 1 for w in engine.earlier})
                     for word in text.split():
-                        if CALL.fullmatch(word):
+                        if is_call(word):
                             clear[word] = clear.get(word, 0) + 1
                             if clear[word] >= 2:
                                 book.recent[word] = 1
                 toks = refine(cs, track, book, a.numbers)
-                best = " ".join(t if p >= .7 else t.lower() for t, p in toks)
-                changed = clean(best).replace(" ", "") != clean(text).replace(" ", "")
-                print(f"{time.strftime('%H:%M:%S')} {f:5.0f} Hz  {best}"
-                      + (f"      (heard: {text})" if changed else ""), flush=True)
-                tell("line", time=time.strftime("%H:%M:%S"), hz=round(f), text=best, heard=text if changed else "")
+                again = ", ".join(f"{w.text} maybe {w.reading}" for w in toks if w.reading)
+                print(f"{time.strftime('%H:%M:%S')} {f:5.0f} Hz  {text}" + (f"      ({again})" if again else ""), flush=True)
+                tell("line", time=time.strftime("%H:%M:%S"), hz=round(f), text=text, heard=again)
                 mhz = link.mhz() if link else radio.freq if radio else 0.0
                 if link and mhz:
                     tell("freq", mhz=mhz)
                 report(c.over(toks, d.done, band_of(mhz) or a.band, f), mhz)
+            judge.show(mhz)
             report(c.settle(d.done), mhz)
             now_do = c.coach(d.done)
             if now_do != said:
@@ -2707,6 +2811,7 @@ def cmd_contest(a):
     except KeyboardInterrupt:
         pass
     report(c.settle(d.done, True), mhz)
+    judge.close()
     if view:
         view.close()
     if log:
@@ -2759,6 +2864,7 @@ def cmd_listen(a):
     single = a.single or a.tone
     d, q = make_decoder(a) if single else MultiDecoder(load_model(a.model), None, a.low, a.high, a.delay), queue.Queue()
     overs, spaced = Overs(45), WordSplitter()
+    a.engine = engine = None if single else make_engine(a, a.calls or [p for p in [find_call_list()] if p])
     learner = None
     a.collect = a.collect or a.master
     trainer = None
@@ -2796,6 +2902,7 @@ def cmd_listen(a):
     view = LiveView(a, f"Listening to {name}", single=bool(single)) if a.window else None
     if view and DEV.type == "cuda":
         d.STEP = 0.25
+    judge = None if single else Judge(a, engine, view)
     if view and rig:
         view.send("freq", mhz=rig.freq / 1e6)
     tape, taped = None, 0.0
@@ -2841,6 +2948,8 @@ def cmd_listen(a):
                     rig.next(now)
                     d.reset()
                     overs.open = {}
+                    if engine:
+                        engine.retune()
                     shown, skip = None, 2
                     if view:
                         view.send("freq", mhz=rig.freq / 1e6)
@@ -2850,16 +2959,24 @@ def cmd_listen(a):
                     continue
                 if not single:
                     for f, cs, text in overs.add(new, d.done):
-                        if len(text) < 2 or not has_dashes(cs):
+                        mhz, dots = rig.freq / 1e6 if rig else 0.0, len(text) < 2 or not has_dashes(cs)
+                        judge.heard(cs, f, mhz, "not shown: dots only" if dots else "")
+                        if dots:
                             continue             # nothing but dots: pulses or crackle
-                        text = spaced(text)
+                        decoded, text = text, spaced(text)
+                        sure, words = iter([p for ch, _, p in cs if ch != " "]), []
+                        for w in text.split():   # the splitter only adds spaces, so letters still line up
+                            words.append(Word(w.upper(), min(next(sure) for _ in w)))
+                        engine.feed(words, d.done, f)
                         stamp = time.strftime("%H:%M:%S")
                         line = f"{stamp}  " + (f"{rig.freq / 1e6:.4f} MHz  " if rig else "") + f"{f:4.0f} Hz  {text}"
                         print(line, flush=True)
                         if view:
-                            view.send("line", time=stamp, hz=round(f), text=text, heard="")
+                            view.send("line", time=stamp, hz=round(f), text=text,
+                                      heard=f"decoded without spaces as {decoded}" if decoded != text else "")
                         if log:
                             log.write(line + "\n"); log.flush()
+                    judge.show(rig.freq / 1e6 if rig else 0.0)
                     continue
                 if not new:
                     continue
@@ -2880,6 +2997,8 @@ def cmd_listen(a):
     except KeyboardInterrupt:
         print("\nStopped.")
     finally:
+        if judge:
+            judge.close()
         if learner:
             learner.stop.set()
             learner.tell("stop")
@@ -2990,6 +3109,21 @@ def main():
     def window(s):
         s.add_argument("--window", action="store_true", help="live waterfall and letters in your browser")
         s.add_argument("--window-port", type=int, default=8073)
+
+    def judging(s):
+        s.add_argument("--sensitivity", choices=list(SENSITIVITY), help="how readily callsigns are accepted (default balanced)")
+        s.add_argument("--lists", default=os.path.join(HERE, "callsigns"),
+                       help="folder of callsign lists: MASTER.SCP, SCP.DB, patt3ch.lst, watch.lst")
+        s.add_argument("--calls", action="append", help="callsign list, such as MASTER.SCP (found by itself if N1MM is installed)")
+        s.add_argument("--patterns", action="append", help="callsign pattern list, patt3ch.lst")
+        s.add_argument("--watch", action="append", help="calls to watch for: a file, or K1ABC,W1AW")
+        s.add_argument("--config", help="JSON file with your own thresholds and weights")
+
+    def keeping(s):
+        judging(s)
+        s.add_argument("--explain", action="store_true", help="print the evidence behind each verdict")
+        s.add_argument("--raw", help="also save every decoded character, exactly as decoded, to this file")
+        s.add_argument("--spots", help="also save confirmed stations to this file")
     add("devices", cmd_devices)
     s = add("levels", cmd_levels)
     s.add_argument("--seconds", type=float, default=4)
@@ -3006,7 +3140,7 @@ def main():
     s.add_argument("--device", help="input number or name from the devices command")
     s.add_argument("--band", default="", help="band for the log when no --rig, such as 20m")
     s.add_argument("--rig", help="rigctld address, only to read the frequency for the log")
-    s.add_argument("--calls", help="callsign list, such as MASTER.SCP (found by itself if N1MM is installed)")
+    keeping(s)
     s.add_argument("--numbers", action="store_true", help="exchanges in this contest are always numbers")
     s.add_argument("--n1mm", action="store_true", help="follow N1MM Logger+, which does the sending and logging")
     s.add_argument("--n1mm-port", type=int, default=12060)
@@ -3017,8 +3151,13 @@ def main():
     s.add_argument("wav", nargs="+")
     s.add_argument("--rounds", type=int, default=3)
     s.add_argument("--folder", default=os.path.join(HERE, "heard"))
+    s = add("classify", cmd_classify)
+    s.add_argument("text", nargs="+", help='decoded text to judge, one burst in each pair of quotes')
+    s.add_argument("--contest", help="judge it as part of this contest")
+    judging(s)
     s = add("listen", cmd_listen, True)
     window(s)
+    keeping(s)
     s.add_argument("--device", help="input number or name from the devices command")
     s.add_argument("--record", help="also save the audio to this .wav file")
     s.add_argument("--record-minutes", type=float, default=10)
