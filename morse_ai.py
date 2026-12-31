@@ -19,6 +19,7 @@ morse_ai.py - neural-network Morse (CW) decoder for weak signals.
   python morse_ai.py simulate "CQ DE W1AW" t.wav --snr -10    make a test signal
   python morse_ai.py learn clip.wav "CQ DE W1AW"   teach it from your own clip
   python morse_ai.py train --minutes 60 --resume   more practice on simulated signals
+  python morse_ai.py master --hours 10             full power: big network, hardest conditions
 
 Output: UPPERCASE = confident, lowercase = best guess, treat with suspicion.
 SNR figures are key-down signal power against noise in a 2500 Hz bandwidth.
@@ -89,12 +90,15 @@ def random_text(rng, n):
     return out
 
 
-def key_text(rng, text, wpm, sloppy=0.0, weight=3.0, char_gap=3.0, word_gap=7.0):
+def key_text(rng, text, wpm, sloppy=0.0, weight=3.0, char_gap=3.0, word_gap=7.0, wander=0.0, bug=False):
     """Turn text into on/off times. Returns intervals (k,2) and per-character spans."""
     dit = 1.2 / wpm
     j = lambda u: max(0.35 * u, u * (1 + sloppy * rng.standard_normal())) * dit
+    steady = lambda u: max(0.6 * u, u * (1 + .03 * rng.standard_normal())) * dit    # a bug makes its own dots
     t, iv, spans = 0.0, [], []
     for w, word in enumerate(text.split()):
+        if wander:                               # speed changes from word to word
+            dit = 1.2 / wpm * math.exp(wander * rng.standard_normal())
         if w:
             g = j(word_gap)
             spans.append((" ", t, t + g))
@@ -105,8 +109,8 @@ def key_text(rng, text, wpm, sloppy=0.0, weight=3.0, char_gap=3.0, word_gap=7.0)
             t0 = t
             for k, e in enumerate(MORSE[c]):
                 if k:
-                    t += j(1.0)
-                d = j(1.0 if e == "." else weight)
+                    t += steady(1.0) if bug else j(1.0)
+                d = steady(1.0) if bug and e == "." else j(1.0 if e == "." else weight)
                 iv.append((t, t + d))
                 t += d
             spans.append((c, t0, t))
@@ -130,14 +134,19 @@ def slow_noise(rng, n, fs, rate):
     return np.interp(np.arange(n), np.linspace(0, n, k), rng.standard_normal(k))
 
 
-def random_keying(rng, n):
-    """A random operator somewhere in the middle of sending."""
-    wpm = rng.uniform(9, 42)
+def random_keying(rng, n, wpm=(9, 42), rough=0.0):
+    """A random operator somewhere in the middle of sending. rough: chance of a poor fist."""
+    wpm = rng.uniform(*wpm)
     dur = n / BB_FS
     text = random_text(rng, int(dur * wpm / 60 * 6.5) + 6)
-    iv, spans = key_text(rng, text, wpm, sloppy=rng.choice([0, .05, .1, .16]),
-                         weight=rng.uniform(2.6, 3.6), char_gap=rng.uniform(2.6, 4.2),
-                         word_gap=rng.uniform(6, 10))
+    if rng.random() < rough:                     # straight key or bug, uneven speed and spacing
+        iv, spans = key_text(rng, text, wpm, sloppy=rng.uniform(.12, .26), weight=rng.uniform(2.3, 4.5),
+                             char_gap=rng.uniform(2.3, 5), word_gap=rng.uniform(5.5, 12),
+                             wander=rng.uniform(0, .15), bug=rng.random() < .4)
+    else:
+        iv, spans = key_text(rng, text, wpm, sloppy=rng.choice([0, .05, .1, .16]),
+                             weight=rng.uniform(2.6, 3.6), char_gap=rng.uniform(2.6, 4.2),
+                             word_gap=rng.uniform(6, 10))
     r = rng.random()
     t0 = rng.uniform(0, 3) if r < 0.6 else -rng.uniform(0, dur * 0.6)
     if rng.random() < 0.2:                       # transmission stops part-way
@@ -149,46 +158,64 @@ def random_keying(rng, n):
     return envelope(iv, t0, n, BB_FS), lab.strip()
 
 
-def synth(rng, n, snr_lo, snr_hi):
+# Chance of each difficulty in a practice signal: normal mix, and the harshest mix.
+NORMAL = dict(empty=.07, fade=.5, fade_db=(1, 5), flutter=.2, tilt=.4, floor=.4, floor_db=(1, 4), crash=.45,
+              crash_x=(1, 9), qrm=.5, qrm_hz=(38, 120), qrm_db=(-10, 8), agc=.3, wpm=(9, 42), rough=0,
+              chirp=0, hum=0, narrow=0)
+HARSH = dict(NORMAL, fade=.6, fade_db=(3, 10), flutter=.4, floor=.6, floor_db=(2, 7), crash=.6, crash_x=(3, 25),
+             qrm=.7, qrm_hz=(26, 120), qrm_db=(-5, 20), agc=.5, wpm=(6, 50), rough=.5, chirp=.2, hum=.15, narrow=.5)
+QUIET = {k: 0 if not isinstance(v, tuple) else v for k, v in NORMAL.items()}
+
+
+def synth(rng, n, snr_lo, snr_hi, p=NORMAL):
     """One simulated radio clip at baseband, with its true text."""
     t = np.arange(n) / BB_FS
-    if rng.random() < 0.07:
+    if rng.random() < p["empty"]:
         env, lab = np.zeros(n), ""               # nobody there: must stay silent
     else:
-        env, lab = random_keying(rng, n)
+        env, lab = random_keying(rng, n, p["wpm"], p["rough"])
     amp = np.ones(n)
-    if rng.random() < 0.5:                       # QSB: fading
-        amp = 10 ** (rng.uniform(1, 5) * slow_noise(rng, n, BB_FS, rng.uniform(.1, 1)) / 20)
+    if rng.random() < p["fade"]:                 # QSB: fading
+        amp = 10 ** (rng.uniform(*p["fade_db"]) * slow_noise(rng, n, BB_FS, rng.uniform(.1, 1)) / 20)
         amp = np.minimum(amp, 2)
-    if rng.random() < 0.2:                       # flutter and selective fading (Rayleigh)
+    if rng.random() < p["flutter"]:              # flutter and selective fading (Rayleigh)
         rate = rng.uniform(.2, 6)
         z = slow_noise(rng, n, BB_FS, rate) + 1j * slow_noise(rng, n, BB_FS, rate)
         k = rng.uniform(.5, 4)                   # steady part against the scattered part
         amp = np.minimum(np.abs(math.sqrt(k / (k + 1)) + z / math.sqrt(2 * (k + 1))), 2)
     f = rng.uniform(-12, 12) + rng.uniform(0, 3) * slow_noise(rng, n, BB_FS, .15)
+    if rng.random() < p["chirp"]:                # pitch slides at the start of each element
+        f = f + rng.uniform(-35, 35) * (env - sps.lfilter([.15], [1, -.85], env))
+    if rng.random() < p["hum"]:                  # raw, buzzing note
+        amp = amp * (1 + rng.uniform(.2, .8) * np.sin(2 * np.pi * rng.uniform(45, 110) * t))
     x = env * amp * np.exp(2j * np.pi * np.cumsum(f) / BB_FS + 1j * rng.uniform(0, 6.28))
     snr = rng.uniform(snr_lo, snr_hi)
     npow = BB_FS / (2500 * 10 ** (snr / 10))
     noise = (rng.standard_normal(n) + 1j * rng.standard_normal(n)) * math.sqrt(npow / 2)
-    if rng.random() < 0.4:                       # hiss that is not flat across the band
+    if rng.random() < p["tilt"]:                 # hiss that is not flat across the band
         fr = np.fft.fftfreq(n)
         db = rng.uniform(-6, 6) * fr * 2 + rng.uniform(0, 3) * np.cos(
             2 * np.pi * (fr * rng.uniform(.5, 3) + rng.random()))
         noise = np.fft.ifft(np.fft.fft(noise) * 10 ** (db / 20))
-    if rng.random() < 0.4:                       # noise floor rising and falling
-        noise = noise * 10 ** (rng.uniform(1, 4) * slow_noise(rng, n, BB_FS, rng.uniform(.1, 1.5)) / 20)
-    if rng.random() < 0.45:                      # QRN: static crashes and crackle
+    if rng.random() < p["floor"]:                # noise floor rising and falling
+        noise = noise * 10 ** (rng.uniform(*p["floor_db"]) * slow_noise(rng, n, BB_FS, rng.uniform(.1, 1.5)) / 20)
+    if rng.random() < p["crash"]:                # QRN: static crashes and crackle
         for _ in range(rng.poisson(n / BB_FS * rng.uniform(.2, 3))):
             a = rng.integers(n); k = min(n - a, int(rng.uniform(1, 60)))
-            noise[a:a + k] *= 1 + rng.uniform(1, 9) * np.exp(-3 * np.arange(k) / k)
+            noise[a:a + k] *= 1 + rng.uniform(*p["crash_x"]) * np.exp(-3 * np.arange(k) / k)
     x = x + noise
-    for _ in range(rng.choice([0, 0, 0, 1, 1, 2])):   # QRM: neighbouring stations
-        off = rng.uniform(38, 120) * rng.choice([-1, 1])
-        lvl = 10 ** (rng.uniform(-10, 8) / 20)
+    for _ in range(rng.choice([1, 1, 2]) if rng.random() < p["qrm"] else 0):   # QRM: neighbouring stations
+        off = rng.uniform(*p["qrm_hz"]) * rng.choice([-1, 1])
+        lvl = 10 ** (rng.uniform(*p["qrm_db"]) / 20)
         e = np.ones(n) if rng.random() < .25 else random_keying(rng, n)[0]
         x = x + lvl * e * np.exp(2j * np.pi * off * t + 1j * rng.uniform(0, 6.28))
-    if rng.random() < 0.3:                       # receiver AGC pumping
-        x = x * 10 ** (2 * slow_noise(rng, n, BB_FS, .5) / 20)
+    if rng.random() < p["narrow"]:               # the radio's own CW filter, not always centred
+        fr = np.fft.fftfreq(n, 1 / BB_FS)
+        half, mid = rng.uniform(45, 130), rng.uniform(-25, 25)
+        db = -np.clip((np.abs(fr - mid) - half) * rng.uniform(.5, 3), 0, rng.uniform(15, 50))
+        x = np.fft.ifft(np.fft.fft(x) * 10 ** (db / 20))
+    if rng.random() < p["agc"]:                  # receiver AGC pumping
+        x = x * 10 ** (rng.uniform(1, 4) * slow_noise(rng, n, BB_FS, .5) / 20)
     return x.astype(np.complex64), lab
 
 
@@ -207,13 +234,13 @@ def features(x):
 
 
 class MorseNet(nn.Module):
-    def __init__(self, hidden=144):
+    def __init__(self, hidden=144, layers=2):
         super().__init__()
         self.c1 = nn.Conv2d(1, 16, (5, 5), stride=(1, 2), padding=(2, 2))
         self.c2 = nn.Conv2d(16, 24, (5, 3), stride=(STRIDE, 2), padding=(2, 1))
         self.proj = nn.Linear(24 * 7, hidden)
         self.norm = nn.LayerNorm(hidden)
-        self.rnn = nn.LSTM(hidden, hidden, 2, batch_first=True, bidirectional=True)
+        self.rnn = nn.LSTM(hidden, hidden, layers, batch_first=True, bidirectional=True)
         self.out = nn.Linear(2 * hidden, len(CHARS) + 1)
 
     def forward(self, feats):
@@ -223,12 +250,17 @@ class MorseNet(nn.Module):
         return self.out(h).log_softmax(-1)
 
 
+def net_like(sd):
+    """An empty network of the size these saved weights need."""
+    return MorseNet(sd["norm.weight"].shape[0], sum(bool(re.fullmatch(r"rnn\.weight_ih_l\d+", k)) for k in sd))
+
+
 def load_model(path):
     if not os.path.exists(path):
         sys.exit(f"Model file not found: {path}\nKeep morse_model.pt beside this program, "
                  "or make one with:  python morse_ai.py train")
     sd = torch.load(path, map_location="cpu", weights_only=True)
-    m = MorseNet(sd["norm.weight"].shape[0])
+    m = net_like(sd)
     m.load_state_dict(sd)
     return m.to(DEV).eval()
 
@@ -287,6 +319,220 @@ class SimData(torch.utils.data.IterableDataset):
         while True:
             lo = float(self.level[0])
             yield sim_batch(rng, self.size, lo, lo + 14)
+
+
+class HarshData(torch.utils.data.IterableDataset):
+    """Practice for the master command: level[0] is the weakest signal, level[1] the harsh share."""
+    def __init__(self, size, level, seed):
+        self.size, self.level, self.seed = size, level, seed
+
+    def __iter__(self):
+        w = torch.utils.data.get_worker_info()
+        rng = np.random.default_rng([self.seed, w.id if w else 0])
+        while True:
+            lo, share = float(self.level[0]), float(self.level[1])
+            n = int(rng.uniform(5, 13) * BB_FS)
+            xs, ls = zip(*[synth(rng, n, lo, lo + (12 if lo <= -14 else 14),
+                                 HARSH if rng.random() < share else NORMAL) for _ in range(self.size)])
+            yield torch.from_numpy(np.stack(xs)), ls
+
+
+EXAM = [  # name, SNR range, conditions
+    ("Clean copy, 0 dB", 0, 0, {}),
+    ("Weak, -8 dB", -8, -8, {}),
+    ("Very weak, -10 dB", -10, -10, {}),
+    ("Buried, -12 dB", -12, -12, {}),
+    ("Static crashes, -6 dB", -6, -6, dict(crash=1, crash_x=(3, 20), floor=1, floor_db=(2, 6))),
+    ("Deep fading, -4 dB", -4, -4, dict(fade=1, fade_db=(3, 8), flutter=.5)),
+    ("Crowded band, -4 dB", -4, -4, dict(qrm=1, qrm_hz=(30, 120), qrm_db=(0, 18))),
+    ("Rough hand sending, -4 dB", -4, -4, dict(rough=1)),
+    ("Fast, 38 to 50 WPM, -4 dB", -4, -4, dict(wpm=(38, 50))),
+    ("Slow, 6 to 10 WPM, -8 dB", -8, -8, dict(wpm=(6, 10))),
+    ("Everything at once, -6 dB", -6, -6, HARSH),
+]
+
+
+class Exam:
+    """The same fixed questions every time, never used for practice."""
+    def __init__(self, learner, count=64):
+        self.parts = []
+        for i, (name, lo, hi, p) in enumerate(EXAM):
+            rng = np.random.default_rng([2026, i])
+            got = [synth(rng, 12 * BB_FS, lo, hi, dict(QUIET, **{**p, "empty": 0})) for _ in range(count)]
+            self.parts.append((name, torch.from_numpy(np.stack([g[0] for g in got])), [g[1] for g in got]))
+        if len(learner.tests) >= 2:
+            x, l = learner._batch(np.random.default_rng(5), learner.tests, learner.noise, count)
+            self.parts.append(("Your own radio, buried in noise", x, l))
+        rng = np.random.default_rng(77)
+        self.empty = torch.from_numpy(np.stack([synth(rng, 12 * BB_FS, -10, 0, dict(HARSH, empty=1, qrm=0))[0]
+                                                for _ in range(count)]))
+
+    def read(self, m, x):
+        out = []
+        for part in x.split(16):
+            with torch.no_grad():
+                out += ["".join(c[0] for c in ctc_chars(l)).strip() for l in m(features(part.to(DEV))).cpu()]
+        return out
+
+    def sit(self, m):
+        """Share right for each part, then false letters a minute on empty static."""
+        m.eval()
+        res = []
+        for _, x, labels in self.parts:
+            wrong = sum(min(len(l), edit_distance(g, l)) for g, l in zip(self.read(m, x), labels))
+            res.append(1 - wrong / max(1, sum(map(len, labels))))
+        false = sum(len(g.replace(" ", "")) for g in self.read(m, self.empty)) / (len(self.empty) * .2)
+        return res, false
+
+    @staticmethod
+    def score(result):
+        return float(np.mean(result[0])) - .02 * result[1]
+
+    def card(self, now, new):
+        print(f"\n    {'EXAM (share of letters right)':34}{'in use':>8}{'new':>8}")
+        for (name, _, _), a, b in zip(self.parts, now[0], new[0]):
+            print(f"    {name:34}{a:8.1%}{b:8.1%}" + ("   better" if b > a + .01 else "   worse" if b < a - .01 else ""))
+        print(f"    {'False letters a minute in static':34}{now[1]:8.1f}{new[1]:8.1f}")
+        print(f"    {'OVERALL':34}{self.score(now):8.1%}{self.score(new):8.1%}\n", flush=True)
+
+
+def stay_awake(on):
+    if os.name == "nt":
+        import ctypes
+        ctypes.windll.kernel32.SetThreadExecutionState(0x80000001 if on else 0x80000000)
+
+
+def cmd_master(a):
+    """Long, full-power training. Installs the result only if it passes the exam better."""
+    gpu = DEV.type == "cuda"
+    if gpu:
+        torch.set_float32_matmul_precision("high")
+    current = load_model(a.model)
+    learner = Learner(current, a.model, a.folder)
+    folder = os.path.dirname(os.path.abspath(a.model))
+    ck_path, best_path = os.path.join(folder, "master_progress.pt"), os.path.join(folder, "master_best.pt")
+    print("Writing the exam...", flush=True)
+    exam = Exam(learner, a.questions)
+    now = exam.sit(current)
+    del current
+    ck = None
+    if os.path.exists(ck_path) and not a.fresh:
+        ck = torch.load(ck_path, map_location="cpu", weights_only=True)
+        model = net_like(ck["model"])
+        model.load_state_dict(ck["model"])
+        print(f"Carrying on from {ck['spent'] / 3600:.1f} hours of earlier master training (--fresh starts over)")
+    elif a.improve:
+        model = load_model(a.model)
+    else:
+        model = MorseNet(a.hidden, a.layers)
+    model.to(DEV)
+    average = copy.deepcopy(model)               # smoothed copy: steadier than the raw one
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-3)
+    spent, step, best = 0.0, 0, -1.0
+    if ck:
+        average.load_state_dict(ck["average"]); opt.load_state_dict(ck["opt"])
+        spent, step, best = ck["spent"], ck["step"], ck["best"]
+        ck = None
+    warm = a.improve or spent > 0
+    total = spent + a.hours * 3600
+    size = a.batch or (256 if gpu else 32)
+    cores = os.cpu_count() or 2
+    workers = a.workers if a.workers is not None else (max(1, min(cores - 1, 12 if os.name == "nt" else 24)) if gpu else 0)
+    level = torch.zeros(2).share_memory_()
+    seed = int(time.time())
+    while True:
+        try:
+            data = iter(torch.utils.data.DataLoader(HarshData(size, level, seed), batch_size=None, num_workers=workers,
+                                                    pin_memory=gpu, prefetch_factor=4 if workers else None))
+            break
+        except (OSError, RuntimeError):          # not enough memory for that many helpers
+            if workers <= 1:
+                raise
+            workers //= 2
+    params = sum(p.numel() for p in model.parameters())
+    print(f"Training a {params / 1e6:.1f} million parameter network on "
+          f"{torch.cuda.get_device_name(0) if gpu else 'the CPU'}, {size} signals at a time, {workers} CPU helpers, "
+          f"{len(learner.clips)} clips from your radio.\nCtrl+C stops early and keeps the best version so far.", flush=True)
+    rng = np.random.default_rng()
+    pieces, avg, waited, began, last, first = 1, None, 0.0, time.time(), time.time(), step
+    peak = a.lr or (6e-4 if a.improve else 1e-3)
+    stay_awake(True)
+
+    def check():
+        nonlocal best
+        res = exam.sit(average)
+        exam.card(now, res)
+        if exam.score(res) > best:
+            best = exam.score(res)
+            save_model(average, best_path)
+        cpu = lambda d: {k: v.cpu() for k, v in d.items()}
+        torch.save(dict(model=cpu(model.state_dict()), average=cpu(average.state_dict()), opt=opt.state_dict(),
+                        spent=spent + time.time() - began, step=step, best=best), ck_path + ".tmp")
+        os.replace(ck_path + ".tmp", ck_path)
+
+    try:
+        while (el := spent + time.time() - began) < total:
+            q = el / total
+            level[0] = -16 if warm else 4 - 20 * min(1, q / .15)      # loud first, then deeper into the noise
+            level[1] = .5 if warm else .5 * min(1, max(0, q - .1) / .1)
+            lr = peak * min(1, (step - first + 1) / 500) * (.5 + .5 * math.cos(math.pi * q)) + 1e-6
+            for g in opt.param_groups:
+                g["lr"] = lr
+            t = time.time()
+            x, labels = next(data)
+            waited += time.time() - t
+            model.train()
+            try:
+                opt.zero_grad()
+                k = math.ceil(len(labels) / pieces)
+                loss = 0.0
+                for i in range(0, len(labels), k):
+                    part = ctc_loss(model, x[i:i + k], labels[i:i + k]) * len(labels[i:i + k]) / len(labels)
+                    part.backward()
+                    loss += part.item()
+                if len(learner.clips) >= Learner.NEED and step % 4 == 0:
+                    (.25 * ctc_loss(model, *learner._batch(rng, learner.clips, learner.noise, max(8, k // 4)))).backward()
+            except torch.cuda.OutOfMemoryError:  # work through each batch in smaller pieces
+                opt.zero_grad()
+                torch.cuda.empty_cache()
+                pieces *= 2
+                if pieces > len(labels):
+                    raise
+                print(f"[graphics memory full: now working in {pieces} pieces]", flush=True)
+                continue
+            norm = nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            if not math.isfinite(loss) or not torch.isfinite(norm):
+                continue
+            opt.step()
+            step += 1
+            keep = min(.999, (step - first + 1) / (step - first + 20))
+            with torch.no_grad():
+                for p, m in zip(average.parameters(), model.parameters()):
+                    p.lerp_(m, 1 - keep)
+            avg = loss if avg is None else .98 * avg + .02 * loss
+            if step % 200 == 0:
+                left = (total - el) / 3600
+                print(f"{el / 3600:6.2f} h  step {step:7d}  weakest {level[0]:5.1f} dB  loss {avg:.3f}  "
+                      f"{left:.1f} h left" + (f"  (GPU idle {waited / (time.time() - began):.0%})" if gpu else ""), flush=True)
+            if time.time() - last > a.every * 60:
+                check()
+                last = time.time()
+    except KeyboardInterrupt:
+        print("\nStopping early...")
+    finally:
+        stay_awake(False)
+    check()
+    final = load_model(best_path)
+    res = exam.sit(final)
+    worst = min(b - a_ for a_, b in zip(now[0], res[0]))
+    if exam.score(res) > exam.score(now) + .003 and worst > -.03:
+        keep_path = os.path.splitext(a.model)[0] + "_before_master.pt"
+        shutil.copy(a.model, keep_path)
+        save_model(final, a.model)
+        print(f"INSTALLED: overall {exam.score(now):.1%} -> {exam.score(res):.1%}. Your previous model is {keep_path}")
+    else:
+        print(f"Not installed: it does not beat your current model yet ({exam.score(now):.1%} against "
+              f"{exam.score(res):.1%}). Run the same command again to keep going from here.")
 
 
 def train(a):
@@ -1885,6 +2131,18 @@ def main():
     s = add("learn", cmd_learn, True)
     s.add_argument("wav"); s.add_argument("text")
     s.add_argument("--steps", type=int, default=100)
+    s = add("master", cmd_master)
+    s.add_argument("--hours", type=float, default=10)
+    s.add_argument("--hidden", type=int, default=384, help="network width")
+    s.add_argument("--layers", type=int, default=3, help="network depth")
+    s.add_argument("--improve", action="store_true", help="keep training the current network, not a new bigger one")
+    s.add_argument("--fresh", action="store_true", help="ignore earlier master progress")
+    s.add_argument("--batch", type=int)
+    s.add_argument("--workers", type=int)
+    s.add_argument("--lr", type=float)
+    s.add_argument("--every", type=float, default=20, help="minutes between exams")
+    s.add_argument("--questions", type=int, default=64, help=argparse.SUPPRESS)
+    s.add_argument("--folder", default=os.path.join(HERE, "heard"))
     s = add("train", train)
     s.add_argument("--minutes", type=float, default=60)
     s.add_argument("--resume", action="store_true")
@@ -1894,7 +2152,7 @@ def main():
     s.add_argument("--hidden", type=int, default=144, help="network size for a fresh model; try 256 on a GPU")
     s.add_argument("--seed", type=int)
     a = p.parse_args()
-    if a.fn not in (train, cmd_learn, cmd_study):
+    if a.fn not in (train, cmd_master, cmd_learn, cmd_study):
         torch.set_num_threads(max(1, min(4, (os.cpu_count() or 2) // 2)))    # leave room for the logger
     a.fn(a)
 
