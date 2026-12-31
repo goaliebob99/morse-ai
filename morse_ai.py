@@ -49,7 +49,7 @@ except ImportError as e:
     sys.exit(f"{e.name}.py is missing. Copy it into the same folder as morse_ai.py.")
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-VERSION = "16"
+VERSION = "17"
 DEFAULT_MODEL = os.path.join(HERE, "morse_model.pt")
 
 MORSE = {
@@ -1545,7 +1545,7 @@ class MultiDecoder(Decoder):
     """Reads every Morse signal in the audio at once: your sidetone and each caller."""
     def __init__(self, *args, **kw):
         super().__init__(*args, **kw)
-        self.tracks, self.band, self.unread = [], PassBand(), []
+        self.tracks, self.band, self.unread, self.cut = [], PassBand(), [], set()
 
     BACK = 2.5               # seconds to go back when a new signal appears
     KEEP = 240.0             # seconds of letter probabilities kept for each signal, for combining repeats
@@ -2434,6 +2434,21 @@ class Overs:
         return [(f, cs, show(cs).strip()) for _, f, cs in sorted(done, key=lambda d: d[0]) if cs]
 
 
+def last_words(d, overs):
+    """Read out what is still in the decoder before it is cleared: a retune must not cost what was already heard."""
+    if not overs.open and not any(k["n"] for k in d.tracks) and d.now() - d.t0 < 3:
+        return []                                # the dial is still moving: only scraps
+    end = d.now()
+    got = overs.add(d.feed(np.zeros(0, np.float32), final=True), 1e9)
+    d.cut = {f for f, cs, _ in got if end - cs[-1][1] < .6}      # broken off in mid word
+    return got
+
+
+def whole(toks, d, f):
+    """The words fit to be judged as callsigns: not the stump of one that the dial cut short."""
+    return toks[:-1] if f in d.cut else toks
+
+
 class ContestLog:
     def __init__(self, base, mycall):
         self.csv, self.adi, self.my = base + ".csv", base + ".adi", mycall.upper()
@@ -3062,6 +3077,7 @@ def cmd_contest(a):
         """Follow N1MM: a retune clears the old station, a typed call becomes the one we expect."""
         for e in radio.poll():
             if e[0] == "freq":
+                finish()
                 if a.input and a.input.archive:
                     a.input.archive.event("frequency", a.input.end, mhz=e[1], source="N1MM")
                 print(f"--- {e[1]:.4f} MHz")
@@ -3117,6 +3133,51 @@ def cmd_contest(a):
                 print(f"      *** LOGGED {total}: {e[1]}  sent {e[2]}  received {e[3] or '?'}"
                       + ("  CHECK THIS ONE" if e[4] < .9 else "") + ("  DUPE" if e[5] else "")
                       + (f"   next number {c.serial:03d}" if c.serial else ""), flush=True)
+    def hear(heard):
+        """Everything done with finished bursts of sending."""
+        nonlocal mhz
+        for f, cs, text in heard:
+            track = next((k for k in d.tracks if k["f"] == f), None)
+            repeats([], cs, f, track)
+            judge.heard(cs, f, mhz, found=repeats.found)
+            if len(text) < 2 and not c.pending:
+                continue
+            if book:                         # confirmed on the air: it is real, listed or not
+                book.recent.update({w: 1 for w in engine.earlier})
+                for word in text.split():
+                    if is_call(word) and word == word.upper():      # lowercase letters are doubtful
+                        clear[word] = clear.get(word, 0) + 1
+                        if clear[word] >= 2:
+                            book.recent[word] = 1
+            try:
+                toks = refine(cs, track, book, a.numbers)
+            except Exception:
+                trouble(f"second look at {text!r}")
+                toks = [Word(w.upper(), .5) for w in text.split()]
+            if repeats.found:
+                toks = combine.attach(toks, repeats.found, lambda t, c, best, p, n: Word(t, c, best, p, n))
+            again = say_readings(toks)
+            print(f"{time.strftime('%H:%M:%S')} {f:5.0f} Hz  {text}" + (f"      ({again})" if again else ""), flush=True)
+            tell("line", time=time.strftime("%H:%M:%S"), hz=round(f), text=text, heard=again)
+            mhz = link.mhz() if link else mhz    # when finishing, still the old frequency
+            if link and mhz:
+                tell("freq", mhz=mhz)
+            try:
+                report(c.over(whole(toks, d, f), d.done, band_of(mhz) or a.band, f), mhz)
+            except Exception:
+                trouble(f"contest logic on {[tuple(w) for w in toks]}")
+
+    def finish():
+        """Before a retune or at the end: read and show what is still in the buffer."""
+        try:
+            left = last_words(d, overs)
+            if left:
+                hear(left)
+                judge.show(mhz)
+        except Exception:
+            trouble("finishing the last words")
+        d.cut = set()
+
     if a.wav:
         w = read_wav(a.wav)
 
@@ -3139,36 +3200,7 @@ def cmd_contest(a):
             if view:
                 view.block(x, d, new)
             heard = overs.add(new, d.done)
-            for f, cs, text in heard:
-                track = next((k for k in d.tracks if k["f"] == f), None)
-                repeats([], cs, f, track)
-                judge.heard(cs, f, mhz, found=repeats.found)
-                if len(text) < 2 and not c.pending:
-                    continue
-                if book:                         # confirmed on the air: it is real, listed or not
-                    book.recent.update({w: 1 for w in engine.earlier})
-                    for word in text.split():
-                        if is_call(word) and word == word.upper():      # lowercase letters are doubtful
-                            clear[word] = clear.get(word, 0) + 1
-                            if clear[word] >= 2:
-                                book.recent[word] = 1
-                try:
-                    toks = refine(cs, track, book, a.numbers)
-                except Exception:
-                    trouble(f"second look at {text!r}")
-                    toks = [Word(w.upper(), .5) for w in text.split()]
-                if repeats.found:
-                    toks = combine.attach(toks, repeats.found, lambda t, c, best, p, n: Word(t, c, best, p, n))
-                again = say_readings(toks)
-                print(f"{time.strftime('%H:%M:%S')} {f:5.0f} Hz  {text}" + (f"      ({again})" if again else ""), flush=True)
-                tell("line", time=time.strftime("%H:%M:%S"), hz=round(f), text=text, heard=again)
-                mhz = link.mhz() if link else radio.freq if radio else 0.0
-                if link and mhz:
-                    tell("freq", mhz=mhz)
-                try:
-                    report(c.over(toks, d.done, band_of(mhz) or a.band, f), mhz)
-                except Exception:
-                    trouble(f"contest logic on {[tuple(w) for w in toks]}")
+            hear(heard)
             try:
                 judge.show(mhz)
             except Exception:
@@ -3182,6 +3214,7 @@ def cmd_contest(a):
     except KeyboardInterrupt:
         pass
     finally:
+        finish()
         judge.close()
         if a.input:
             closing_report(a.input)
@@ -3291,7 +3324,48 @@ def cmd_listen(a):
         print(f"Also saving the first {a.record_minutes:g} minutes to {a.record}, at the decoder's 8000 samples a second")
     if not single:
         print("Reading every CW signal in the receive filter. Each line is one station.\n")
-    shown, col = None, 0
+    shown, col, mhz = None, 0, 0.0
+
+    def hear(heard):
+        """Everything done with finished bursts of sending."""
+        for f, cs, text in heard:
+            on, dots = rig.freq / 1e6 if rig else mhz, len(text) < 2 or not has_dashes(cs)
+            track = next((k for k in d.tracks if k["f"] == f), None)
+            if not dots:
+                repeats([], cs, f, track)
+            judge.heard(cs, f, on, "not shown: dots only" if dots else "", repeats.found if not dots else ())
+            if dots:
+                continue             # nothing but dots: pulses or crackle
+            decoded, text = text, spaced(text)
+            sure, words = iter([p for ch, _, p in cs if ch != " "]), []
+            for w in text.split():   # the splitter only adds spaces, so letters still line up
+                words.append(Word(w.upper(), min(next(sure) for _ in w)))
+            words = combine.attach(words, repeats.found, lambda t, c, best, p, n: Word(t, c, best, p, n))
+            fixed = say_readings(words)
+            try:
+                engine.feed(whole(words, d, f), d.done, f)
+            except Exception:
+                trouble(f"callsign rules on {[tuple(w) for w in words]}")
+            stamp = time.strftime("%H:%M:%S")
+            line = f"{stamp}  " + (f"{rig.freq / 1e6:.4f} MHz  " if rig else "") + f"{f:4.0f} Hz  {text}" + (f"      ({fixed})" if fixed else "")
+            print(line, flush=True)
+            if view:
+                view.send("line", time=stamp, hz=round(f), text=text,
+                          heard=fixed or (f"decoded without spaces as {decoded}" if decoded != text else ""))
+            if log:
+                log.write(line + "\n"); log.flush()
+
+    def finish():
+        """Before a retune or at the end: read and show what is still in the buffer."""
+        try:
+            left = [] if single else last_words(d, overs)
+            if left:
+                hear(left)
+                judge.show(mhz)
+        except Exception:
+            trouble("finishing the last words")
+        d.cut = set()
+
     try:
         with inp:
             for x in inp.blocks():
@@ -3301,6 +3375,8 @@ def cmd_listen(a):
                 now += len(x) / AUDIO_FS
                 for e in radio.poll() if radio else ():
                     if e[0] == "freq":           # the radio was tuned: what was heard belongs to the old frequency
+                        finish()
+                        mhz = e[1]
                         print(f"--- {e[1]:.4f} MHz")
                         d.reset()
                         overs.open = {}
@@ -3343,32 +3419,7 @@ def cmd_listen(a):
                     inp.drop()                   # audio from the old frequency
                     continue
                 if not single:
-                    for f, cs, text in overs.add(new, d.done):
-                        mhz, dots = rig.freq / 1e6 if rig else radio.freq if radio else 0.0, len(text) < 2 or not has_dashes(cs)
-                        track = next((k for k in d.tracks if k["f"] == f), None)
-                        if not dots:
-                            repeats([], cs, f, track)
-                        judge.heard(cs, f, mhz, "not shown: dots only" if dots else "", repeats.found if not dots else ())
-                        if dots:
-                            continue             # nothing but dots: pulses or crackle
-                        decoded, text = text, spaced(text)
-                        sure, words = iter([p for ch, _, p in cs if ch != " "]), []
-                        for w in text.split():   # the splitter only adds spaces, so letters still line up
-                            words.append(Word(w.upper(), min(next(sure) for _ in w)))
-                        words = combine.attach(words, repeats.found, lambda t, c, best, p, n: Word(t, c, best, p, n))
-                        fixed = say_readings(words)
-                        try:
-                            engine.feed(words, d.done, f)
-                        except Exception:
-                            trouble(f"callsign rules on {[tuple(w) for w in words]}")
-                        stamp = time.strftime("%H:%M:%S")
-                        line = f"{stamp}  " + (f"{rig.freq / 1e6:.4f} MHz  " if rig else "") + f"{f:4.0f} Hz  {text}" + (f"      ({fixed})" if fixed else "")
-                        print(line, flush=True)
-                        if view:
-                            view.send("line", time=stamp, hz=round(f), text=text,
-                                      heard=fixed or (f"decoded without spaces as {decoded}" if decoded != text else ""))
-                        if log:
-                            log.write(line + "\n"); log.flush()
+                    hear(overs.add(new, d.done))
                     try:
                         judge.show(rig.freq / 1e6 if rig else radio.freq if radio else 0.0)
                     except Exception:
@@ -3393,6 +3444,7 @@ def cmd_listen(a):
     except KeyboardInterrupt:
         print("\nStopped.")
     finally:
+        finish()
         if judge:
             judge.close()
         closing_report(inp)
