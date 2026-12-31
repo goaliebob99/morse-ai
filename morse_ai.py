@@ -136,7 +136,7 @@ def slow_noise(rng, n, fs, rate):
     return np.interp(np.arange(n), np.linspace(0, n, k), rng.standard_normal(k))
 
 
-def random_keying(rng, n, wpm=(9, 42), rough=0.0):
+def random_keying(rng, n, wpm=(9, 42), rough=0.0, wide=.12):
     """A random operator somewhere in the middle of sending. rough: chance of a poor fist."""
     wpm = rng.uniform(*wpm)
     dur = n / BB_FS
@@ -145,6 +145,10 @@ def random_keying(rng, n, wpm=(9, 42), rough=0.0):
         iv, spans = key_text(rng, text, wpm, sloppy=rng.uniform(.12, .26), weight=rng.uniform(2.3, 4.5),
                              char_gap=rng.uniform(2.3, 5), word_gap=rng.uniform(5.5, 12),
                              wander=rng.uniform(0, .15), bug=rng.random() < .4)
+    elif rng.random() < wide:                    # slow practice style: quick letters, wide gaps (W1AW)
+        gap = rng.uniform(4.5, 13)
+        iv, spans = key_text(rng, text, rng.uniform(13, 26), sloppy=rng.choice([0, .05, .1]), weight=rng.uniform(2.7, 3.4),
+                             char_gap=gap, word_gap=gap * rng.uniform(2.1, 2.9))
     else:
         iv, spans = key_text(rng, text, wpm, sloppy=rng.choice([0, .05, .1, .16]),
                              weight=rng.uniform(2.6, 3.6), char_gap=rng.uniform(2.6, 4.2),
@@ -161,21 +165,41 @@ def random_keying(rng, n, wpm=(9, 42), rough=0.0):
 
 
 # Chance of each difficulty in a practice signal: normal mix, and the harshest mix.
-NORMAL = dict(empty=.07, fade=.5, fade_db=(1, 5), flutter=.2, tilt=.4, floor=.4, floor_db=(1, 4), crash=.45,
+NORMAL = dict(empty=.1, fade=.5, fade_db=(1, 5), flutter=.2, tilt=.4, floor=.4, floor_db=(1, 4), crash=.45,
               crash_x=(1, 9), qrm=.5, qrm_hz=(38, 120), qrm_db=(-10, 8), agc=.3, wpm=(9, 42), rough=0,
-              chirp=0, hum=0, narrow=0)
+              chirp=0, hum=0, narrow=0, junk=.6, wide=.12)
 HARSH = dict(NORMAL, fade=.6, fade_db=(3, 10), flutter=.4, floor=.6, floor_db=(2, 7), crash=.6, crash_x=(3, 25),
              qrm=.7, qrm_hz=(26, 120), qrm_db=(-5, 20), agc=.5, wpm=(6, 50), rough=.5, chirp=.2, hum=.15, narrow=.5)
 QUIET = {k: 0 if not isinstance(v, tuple) else v for k, v in NORMAL.items()}
 
 
+def not_morse(rng, n):
+    """Signals that share the band but carry no Morse: pulses, data tones, carriers being tuned past."""
+    t = np.arange(n) / BB_FS
+    kind = rng.integers(4)
+    if kind == 0:                                # steady pulses
+        x = ((t * rng.uniform(4, 28) + rng.random()) % 1 < rng.uniform(.25, .7)).astype(float)
+        f = np.zeros(n) + rng.uniform(-12, 12)
+    elif kind == 1:                              # two-tone data
+        k = max(2, int(BB_FS / rng.uniform(20, 90)))
+        x, f = np.ones(n), np.repeat(rng.integers(0, 2, n // k + 1), k)[:n] * rng.uniform(25, 170) - rng.uniform(0, 80)
+    elif kind == 2:                              # a carrier sliding through
+        x, f = np.ones(n), np.cumsum(np.cumsum(rng.standard_normal(n))) * 1e-3 * rng.uniform(.2, 3) + rng.uniform(-90, 90)
+    else:                                        # a plain carrier, perhaps switched now and then
+        x, f = (slow_noise(rng, n, BB_FS, .3) > rng.uniform(-2, .3)).astype(float), np.zeros(n) + rng.uniform(-12, 12)
+    if rng.random() < .4:                        # only there part of the time
+        a, b = sorted(rng.integers(n, size=2)); x = x * ((np.arange(n) >= a) & (np.arange(n) < b))
+    return x * np.exp(2j * np.pi * np.cumsum(f) / BB_FS)
+
+
 def synth(rng, n, snr_lo, snr_hi, p=NORMAL, static=None):
     """One simulated radio clip at baseband, with its true text."""
-    t = np.arange(n) / BB_FS
+    t, junk = np.arange(n) / BB_FS, 0
     if rng.random() < p["empty"]:
+        junk = not_morse(rng, n) if rng.random() < p["junk"] else 0
         env, lab = np.zeros(n), ""               # nobody there: must stay silent
     else:
-        env, lab = random_keying(rng, n, p["wpm"], p["rough"])
+        env, lab = random_keying(rng, n, p["wpm"], p["rough"], p["wide"])
     amp = np.ones(n)
     if rng.random() < p["fade"]:                 # QSB: fading
         amp = 10 ** (rng.uniform(*p["fade_db"]) * slow_noise(rng, n, BB_FS, rng.uniform(.1, 1)) / 20)
@@ -190,7 +214,7 @@ def synth(rng, n, snr_lo, snr_hi, p=NORMAL, static=None):
         f = f + rng.uniform(-35, 35) * (env - sps.lfilter([.15], [1, -.85], env))
     if rng.random() < p["hum"]:                  # raw, buzzing note
         amp = amp * (1 + rng.uniform(.2, .8) * np.sin(2 * np.pi * rng.uniform(45, 110) * t))
-    x = env * amp * np.exp(2j * np.pi * np.cumsum(f) / BB_FS + 1j * rng.uniform(0, 6.28))
+    x = env * amp * np.exp(2j * np.pi * np.cumsum(f) / BB_FS + 1j * rng.uniform(0, 6.28)) + junk
     snr = rng.uniform(snr_lo, snr_hi)
     npow = BB_FS / (2500 * 10 ** (snr / 10))
     noise = (rng.standard_normal(n) + 1j * rng.standard_normal(n)) * math.sqrt(npow / 2)
@@ -363,6 +387,7 @@ EXAM = [  # name, SNR range, conditions
     ("Rough hand sending, -4 dB", -4, -4, dict(rough=1)),
     ("Fast, 38 to 50 WPM, -4 dB", -4, -4, dict(wpm=(38, 50))),
     ("Slow, 6 to 10 WPM, -8 dB", -8, -8, dict(wpm=(6, 10))),
+    ("Wide letter spacing, 0 dB", 0, 0, dict(wide=1)),
     ("Everything at once, -6 dB", -6, -6, HARSH),
 ]
 
@@ -378,7 +403,7 @@ class Exam:
         self.count, self.fixed = count, len(self.parts)
         self.radio(learner)
         rng = np.random.default_rng(77)
-        self.empty = torch.from_numpy(np.stack([synth(rng, 12 * BB_FS, -10, 0, dict(HARSH, empty=1, qrm=0))[0]
+        self.empty = torch.from_numpy(np.stack([synth(rng, 12 * BB_FS, -10, 5, dict(HARSH, empty=1, qrm=0, junk=.5))[0]
                                                 for _ in range(count)]))
 
     def radio(self, learner):
@@ -414,7 +439,7 @@ class Exam:
         print(f"\n    {'EXAM (share of letters right)':34}{'in use':>8}{'new':>8}")
         for (name, _, _), a, b in zip(self.parts, now[0], new[0]):
             print(f"    {name:34}{a:8.1%}{b:8.1%}" + ("   better" if b > a + .01 else "   worse" if b < a - .01 else ""))
-        print(f"    {'False letters a minute in static':34}{now[1]:8.1f}{new[1]:8.1f}")
+        print(f"    {'False letters a minute, no Morse':34}{now[1]:8.1f}{new[1]:8.1f}")
         print(f"    {'OVERALL':34}{self.score(now):8.1%}{self.score(new):8.1%}\n", flush=True)
 
 
@@ -469,7 +494,7 @@ def master(a):
     roomy = gpu and torch.cuda.get_device_properties(0).total_memory > 10e9
     size = a.batch or (256 if roomy else 160 if gpu else 32)
     cores = os.cpu_count() or 2
-    workers = a.workers if a.workers is not None else (max(1, min(cores - 1, 12 if os.name == "nt" else 24)) if gpu else 0)
+    workers = a.workers if a.workers is not None else (max(1, min(cores - 1, 4)) if gpu else 0)
     level = torch.zeros(2).share_memory_()
     seed = int(time.time())
     while True:
@@ -485,8 +510,13 @@ def master(a):
     print(f"Training a {params / 1e6:.1f} million parameter network on "
           f"{torch.cuda.get_device_name(0) if gpu else 'the CPU'}, {size} signals at a time, {workers} CPU helpers, "
           f"{len(learner.clips)} clips from your radio.\nCtrl+C stops early and keeps your progress.", flush=True)
+    t = time.time()
+    print("Starting the helpers...", flush=True)
+    ready = next(data)
+    print(f"Ready after {time.time() - t:.0f} s. A progress line follows every 30 seconds.", flush=True)
     rng = np.random.default_rng()
     pieces, avg, waited, began, last, first = 1, None, 0.0, time.time(), time.time(), step
+    said, said_step, said_wait = time.time(), step, 0.0
     peak, looked, reread, known = a.lr or (6e-4 if a.improve else 1e-3), 0.0, time.time(), len(learner.names)
     stay_awake(True)
 
@@ -508,7 +538,7 @@ def master(a):
 
     def wait_for_cw():
         """Stop everything while the band is empty. Returns False when listening has ended."""
-        nonlocal began, last
+        nonlocal began, last, said
         idle = radio_state()
         if idle is None:
             return False
@@ -521,7 +551,7 @@ def master(a):
         while (idle := radio_state()) is not None and idle >= Learner.IDLE:
             time.sleep(1)
         gap = time.time() - paused
-        began, last = began + gap, last + gap    # paused time does not count
+        began, last, said = began + gap, last + gap, said + gap    # paused time does not count
         if idle is not None:
             print(f"[{time.strftime('%H:%M:%S')} CW heard: training resumed after {gap / 60:.1f} min]", flush=True)
         return idle is not None
@@ -572,7 +602,8 @@ def master(a):
             for g in opt.param_groups:
                 g["lr"] = lr
             t = time.time()
-            x, labels = next(data)
+            x, labels = ready or next(data)
+            ready = None
             waited += time.time() - t
             model.train()
             try:
@@ -605,13 +636,16 @@ def master(a):
                 for p, m in zip(average.parameters(), model.parameters()):
                     p.lerp_(m, 1 - keep)
             avg = loss if avg is None else .98 * avg + .02 * loss
-            if step % 200 == 0:
-                left = (total - el) / 3600
-                print(f"{el / 3600:6.2f} h  step {step:7d}  weakest {level[0]:5.1f} dB  loss {avg:.3f}  "
-                      f"{left:.1f} h left" + (f"  (GPU idle {waited / (time.time() - began):.0%})" if gpu else ""), flush=True)
+            if time.time() - said > 30:
+                gap = time.time() - said
+                print(f"{el / 3600:6.2f} h  step {step:7d}  {(step - said_step) * size / gap:5.0f} signals/s  "
+                      f"weakest {level[0]:5.1f} dB  loss {avg:.3f}  {(total - el) / 3600:.1f} h left  "
+                      f"(waiting for practice signals {(waited - said_wait) / gap:.0%})", flush=True)
+                said, said_step, said_wait = time.time(), step, waited
             if time.time() - last > a.every * 60:
                 check()
-                last = time.time()
+                last = said = time.time()
+                said_step, said_wait = step, waited
     except KeyboardInterrupt:
         print("\nStopping early...")
     finally:
@@ -780,6 +814,18 @@ class Decoder:
         return out
 
 
+def has_dashes(chars):
+    """Real Morse mixes dots and dashes. Pulses and crackle read as nothing but E, I, S, H and 5."""
+    return sum(c[0] in "TMOANDUGKRWBCFJLPQVXYZ0123467891/?.,=" for c in chars) >= 2
+
+
+def tonal(x):
+    """Does this baseband clip hold any steady pitch, however weak?"""
+    p = np.mean(np.abs(np.fft.fft(x[:len(x) // 256 * 256].reshape(-1, 256) * np.hanning(256), axis=1)) ** 2, axis=0)
+    p = np.concatenate([p[-95:], p[:96]])        # inside +/-93 Hz
+    return p.max() > 3.0 * np.median(p)
+
+
 class Learner:
     """Self-teaching. Copy that was strong enough to be sure about is buried in extra
     noise, some of it recorded from your own band, and the network practises reading
@@ -818,6 +864,8 @@ class Learner:
         with self.lock:
             self.names.add(name)
             if not text:
+                if tonal(x):                     # a weak signal is in there: it must not be used as static
+                    return
                 self.noise = (self.noise + [x])[-self.NOISE_MAX:]
                 return
             self.new += 1
@@ -828,7 +876,7 @@ class Learner:
 
     def offer(self, x, chars, t, pitch=0):
         heard = [c[1] for c in chars if c[0] != " " and c[2] >= 0.8]
-        if len(heard) >= 3:                      # real Morse, not a chance blip in the noise
+        if len(heard) >= 3 and has_dashes(chars):                     # real Morse, not a chance blip in the noise
             self.last_cw = max(self.last_cw, time.time() - max(0.0, len(x) / BB_FS - heard[-1]))
             if time.time() - self.told_file > 1:
                 self.tell(f"{self.last_cw:.0f}")
@@ -837,7 +885,7 @@ class Learner:
             return
         x = x[:n] / (np.sqrt(np.mean(np.abs(x[:n]) ** 2)) + 1e-12)
         letters = [c for c in chars if c[0] != " "]
-        if len(letters) >= 8 and min(c[2] for c in chars) >= 0.9 \
+        if len(letters) >= 8 and min(c[2] for c in chars) >= 0.9 and has_dashes(chars) \
                 and t >= self.next_t.get(round(pitch / 25), 0):
             self.next_t[round(pitch / 25)] = t + Decoder.WINDOW
             text = "".join(c[0] for c in chars).strip()
@@ -955,6 +1003,61 @@ class Learner:
 def backup(path):
     if os.path.exists(path) and not os.path.exists(path + ".bak"):
         shutil.copy(path, path + ".bak")
+
+
+HAM_WORDS = set(WORDS) | set(
+    "POTA SOTA SKCC HNY TKS QRS QRX PSE EE HI NW AL AK AZ AR CA CO CT FL GA IA ID IL IN KS KY LA MA MD ME MI MN MO "
+    "MS MT NC ND NE NH NJ NM NV NY OH OK OR PA RI SC SD TN TX UT VA VT WA WI WV WY ON BC AB QC".split())
+
+
+class WordSplitter:
+    """Puts back spaces an operator ran together: CQPOTAKD7LXK -> CQ POTA KD7LX K. It only ever
+    adds spaces, and only when every piece is a known word, a report or a callsign."""
+    def __init__(self):
+        self.calls = {}
+
+    def __call__(self, text):
+        out = []
+        for tok in text.split():
+            up = tok.upper()
+            if CALL.fullmatch(up):
+                self.calls[up] = self.calls.get(up, 0) + 1
+            whole = CALL.fullmatch(up) and self.calls.get(up[:-1], 0) < 2 and "73" not in up
+            if len(up) >= 4 and (any(c.isdigit() for c in up) or up.startswith("CQ")) and not whole:
+                cuts = self.split(up)
+                if cuts:
+                    out += [tok[a:b] for a, b in cuts]
+                    for a, b in cuts:
+                        if CALL.fullmatch(up[a:b]):
+                            self.calls[up[a:b]] = self.calls.get(up[a:b], 0) + 1
+                    continue
+            out.append(tok)
+        return " ".join(out)
+
+    def split(self, w):
+        best = [(0.0, None)] + [(1e9, None)] * len(w)
+        for b in range(1, len(w) + 1):
+            for a in range(max(0, b - 9), b):
+                p = w[a:b]
+                if p in HAM_WORDS and len(p) > 1:
+                    cost = 1.0
+                elif p in ("K", "R"):
+                    cost = 0.8
+                elif CALL.fullmatch(p) and len(p) >= 4 and not re.search(r"5NN|599|CQ|POTA|73", p):
+                    cost = 1.0 if self.calls.get(p, 0) > 1 else 2.6 if re.search(r"(K|EE|TU|BK)$", p) else 1.6
+                elif re.fullmatch(r"[1-5][1-9N][1-9N]|73|72", p):
+                    cost = 1.2
+                else:
+                    continue
+                if best[a][0] + cost < best[b][0]:
+                    best[b] = (best[a][0] + cost, a)
+        if best[-1][1] is None:
+            return None
+        cuts, b = [], len(w)
+        while b:
+            a = best[b][1]
+            cuts.append((a, b)); b = a
+        return cuts[::-1]
 
 
 def show(chars, threshold=0.7):
@@ -2055,7 +2158,7 @@ def cmd_listen(a):
     sd = get_sounddevice()
     single = a.single or a.tone
     d, q = make_decoder(a) if single else MultiDecoder(load_model(a.model), None, a.low, a.high, a.delay), queue.Queue()
-    overs = Overs(45)
+    overs, spaced = Overs(45), WordSplitter()
     learner = None
     a.collect = a.collect or a.master
     trainer = None
@@ -2147,8 +2250,9 @@ def cmd_listen(a):
                     continue
                 if not single:
                     for f, cs, text in overs.add(new, d.done):
-                        if len(text) < 2:
-                            continue
+                        if len(text) < 2 or not has_dashes(cs):
+                            continue             # nothing but dots: pulses or crackle
+                        text = spaced(text)
                         stamp = time.strftime("%H:%M:%S")
                         line = f"{stamp}  " + (f"{rig.freq / 1e6:.4f} MHz  " if rig else "") + f"{f:4.0f} Hz  {text}"
                         print(line, flush=True)
