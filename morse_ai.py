@@ -19,7 +19,7 @@ morse_ai.py - neural-network Morse (CW) decoder for weak signals.
   python morse_ai.py simulate "CQ DE W1AW" t.wav --snr -10    make a test signal
   python morse_ai.py learn clip.wav "CQ DE W1AW"   teach it from your own clip
   python morse_ai.py train --minutes 60 --resume   more practice on simulated signals
-  python morse_ai.py listen --collect --window     listen and save real signals for master to learn from
+  python morse_ai.py listen --master --window      listen, and train at full power while CW is being received
   python morse_ai.py master --hours 10             full power: big network, your radio's signals and
                                                    static, hardest conditions
 
@@ -254,6 +254,7 @@ class MorseNet(nn.Module):
     def forward(self, feats):
         h = F.relu(self.c2(F.relu(self.c1(feats[:, None]))))
         h = h.permute(0, 2, 1, 3).flatten(2)
+        self.rnn.flatten_parameters()            # keep the weights in one block on the GPU
         h, _ = self.rnn(F.relu(self.norm(self.proj(h))))
         return self.out(h).log_softmax(-1)
 
@@ -424,6 +425,17 @@ def stay_awake(on):
 
 
 def cmd_master(a):
+    if not (a.follow and os.name == "nt"):
+        return master(a)
+    try:                                         # in its own window: keep the last message readable
+        master(a)
+    except BaseException:
+        import traceback
+        traceback.print_exc()
+    input("Press Enter to close this window.")
+
+
+def master(a):
     """Long, full-power training. Installs the result only if it passes the exam better."""
     gpu = DEV.type == "cuda"
     if gpu:
@@ -454,7 +466,8 @@ def cmd_master(a):
         spent, step, ramp = ck["spent"], ck["step"], ck["ramp"]
         ck = None
     total = spent + a.hours * 3600
-    size = a.batch or (256 if gpu else 32)
+    roomy = gpu and torch.cuda.get_device_properties(0).total_memory > 10e9
+    size = a.batch or (256 if roomy else 160 if gpu else 32)
     cores = os.cpu_count() or 2
     workers = a.workers if a.workers is not None else (max(1, min(cores - 1, 12 if os.name == "nt" else 24)) if gpu else 0)
     level = torch.zeros(2).share_memory_()
@@ -474,13 +487,51 @@ def cmd_master(a):
           f"{len(learner.clips)} clips from your radio.\nCtrl+C stops early and keeps your progress.", flush=True)
     rng = np.random.default_rng()
     pieces, avg, waited, began, last, first = 1, None, 0.0, time.time(), time.time(), step
-    peak = a.lr or (6e-4 if a.improve else 1e-3)
+    peak, looked, reread, known = a.lr or (6e-4 if a.improve else 1e-3), 0.0, time.time(), len(learner.names)
     stay_awake(True)
+
+    def save():
+        cpu = lambda d: {k: v.cpu() for k, v in d.items()}
+        torch.save(dict(model=cpu(model.state_dict()), average=cpu(average.state_dict()), opt=opt.state_dict(),
+                        spent=spent + time.time() - began, step=step, ramp=ramp), ck_path + ".tmp")
+        os.replace(ck_path + ".tmp", ck_path)
+
+    def radio_state():
+        """Seconds since the listener last heard CW, or None once it has been stopped."""
+        try:
+            with open(os.path.join(a.folder, "last_cw.txt")) as f:
+                text = f.read().strip()
+            return None if text == "stop" else time.time() - float(text or 0)
+        except (OSError, ValueError):
+            return radio_state.last              # caught mid-write
+    radio_state.last = 0.0
+
+    def wait_for_cw():
+        """Stop everything while the band is empty. Returns False when listening has ended."""
+        nonlocal began, last
+        idle = radio_state()
+        if idle is None:
+            return False
+        if idle < Learner.IDLE:
+            return True
+        paused = time.time()
+        print(f"[{time.strftime('%H:%M:%S')} no CW for a minute: training paused]", flush=True)
+        if step > first:
+            save()
+        while (idle := radio_state()) is not None and idle >= Learner.IDLE:
+            time.sleep(1)
+        gap = time.time() - paused
+        began, last = began + gap, last + gap    # paused time does not count
+        if idle is not None:
+            print(f"[{time.strftime('%H:%M:%S')} CW heard: training resumed after {gap / 60:.1f} min]", flush=True)
+        return idle is not None
 
     def check():
         """Exam time: save progress, take in new real signals, install if better."""
         nonlocal now, current
-        fresh = learner.refresh()
+        nonlocal known
+        learner.refresh()
+        fresh, known = len(learner.names) - known, len(learner.names)
         if fresh:
             print(f"[{fresh} new recordings from your radio: now {len(learner.clips) + len(learner.tests)} signals, "
                   f"{len(learner.noise)} stretches of static]")
@@ -488,10 +539,7 @@ def cmd_master(a):
             now = exam.sit(current)
         res = exam.sit(average)
         exam.card(now, res)
-        cpu = lambda d: {k: v.cpu() for k, v in d.items()}
-        torch.save(dict(model=cpu(model.state_dict()), average=cpu(average.state_dict()), opt=opt.state_dict(),
-                        spent=spent + time.time() - began, step=step, ramp=ramp), ck_path + ".tmp")
-        os.replace(ck_path + ".tmp", ck_path)
+        save()
         worst = min(b - a_ for a_, b in zip(now[0], res[0]))
         if exam.score(res) <= exam.score(now) + .003 or worst < -.03:
             return False
@@ -507,6 +555,15 @@ def cmd_master(a):
 
     try:
         while (el := spent + time.time() - began) < total:
+            if a.follow and time.time() - looked > 1:
+                looked = time.time()
+                if not wait_for_cw():
+                    print("Listening has stopped, so training stops too.")
+                    break
+                continue
+            if time.time() - reread > 60:        # what the radio has heard in the last minute
+                learner.refresh()
+                reread = time.time()
             q = el / total
             grown = 1 if a.improve else min(1, el / ramp)
             level[0] = 4 - 20 * grown            # loud first, then deeper into the noise
@@ -529,7 +586,7 @@ def cmd_master(a):
                 if len(learner.clips) >= Learner.NEED and grown > .4:
                     # Real signals off your radio, in every step. The more there are, the more they count.
                     real = ctc_loss(model, *learner._batch(rng, learner.clips, learner.noise, max(8, k // 4)))
-                    (min(.6, .1 + len(learner.clips) / 400) * real).backward()
+                    (min(1.0, .2 + len(learner.clips) / 300) * real).backward()
             except torch.cuda.OutOfMemoryError:  # work through each batch in smaller pieces
                 opt.zero_grad()
                 torch.cuda.empty_cache()
@@ -729,9 +786,10 @@ class Learner:
     it. A new version is used only if it does better on clips held back for testing
     without getting worse on simulated signals."""
     NEED, KEEP_MAX, NOISE_MAX = 8, 5000, 1000
+    IDLE = 60           # seconds without CW before all training stops
 
     def __init__(self, model, path, folder, log=print, train=True):
-        self.names, self.train = set(), train
+        self.names, self.train, self.last_cw, self.told_file = set(), train, 0.0, 0.0
         self.model, self.path, self.folder, self.log = model, path, folder, log
         self.lock = threading.Lock()
         self.clips, self.tests, self.noise = [], [], []
@@ -769,6 +827,11 @@ class Learner:
                 self.clips = (self.clips + [(x, text)])[-self.KEEP_MAX:]
 
     def offer(self, x, chars, t):
+        heard = [c[1] for c in chars if c[0] != " " and c[2] >= 0.8]
+        if len(heard) >= 3:                      # real Morse, not a chance blip in the noise
+            self.last_cw = max(self.last_cw, time.time() - max(0.0, len(x) / BB_FS - heard[-1]))
+            if time.time() - self.told_file > 1:
+                self.tell(f"{self.last_cw:.0f}")
         n = int(Decoder.WINDOW * BB_FS)
         if len(x) < n:
             return
@@ -777,7 +840,7 @@ class Learner:
         if len(letters) >= 8 and min(c[2] for c in chars) >= 0.9 and t >= self.next_t:
             self.next_t = t + Decoder.WINDOW
             text = "".join(c[0] for c in chars).strip()
-        elif not letters and t >= self.next_noise:
+        elif not letters and t >= self.next_noise and self.active():
             self.next_noise = t + 2 * Decoder.WINDOW
             text = ""
         else:
@@ -788,6 +851,18 @@ class Learner:
         with open(path + ".tmp", "wb") as f:
             np.savez(f, x=x.astype(np.complex64), text=text)
         os.replace(path + ".tmp", path)
+
+    def active(self):
+        return time.time() - self.last_cw < self.IDLE
+
+    def tell(self, text):
+        """Leave word for the master command, which runs as a separate program."""
+        self.told_file = time.time()
+        try:
+            with open(os.path.join(self.folder, "last_cw.txt"), "w") as f:
+                f.write(text)
+        except OSError:
+            pass                                 # being read at this instant: next second will do
 
     def _bury(self, rng, x, noise):
         n = len(x)
@@ -829,6 +904,8 @@ class Learner:
         opt = torch.optim.AdamW(m.parameters(), lr=2e-4)
         steps, size = (300, 64) if gpu else (60, 16)
         for i in range(steps):
+            while not self.active() and not self.stop.is_set():
+                self.stop.wait(1)                # no CW for a minute: wait for the next signal
             if self.stop.is_set():
                 return
             m.train()
@@ -854,7 +931,7 @@ class Learner:
         stamp = lambda: os.path.getmtime(self.path) if os.path.exists(self.path) else 0
         seen, told, asked = stamp(), 0, time.time()
         while not self.stop.wait(1.0):
-            if self.train and self.ready():
+            if self.train and self.ready() and self.active():
                 self.practise()
                 seen = stamp()
             if self.train:
@@ -931,6 +1008,7 @@ def cmd_study(a):
         print(f"{w}: {len(lr.clips) + len(lr.tests)} clear clips and {len(lr.noise)} noise clips so far")
     if len(lr.clips) < lr.NEED or not lr.tests:
         sys.exit("Not enough clear copy yet; it needs about 2 minutes of clearly readable Morse.")
+    lr.IDLE = math.inf                           # working from recordings, not live
     for _ in range(a.rounds):
         lr.practise()
 
@@ -1102,12 +1180,12 @@ class Scanner:
     frequencies where it has already heard good Morse."""
     PEEK = 3.5                                  # seconds before giving up on an empty spot
 
-    def __init__(self, link, spec, step, dwell, longest):
+    def __init__(self, link, spec, step, dwell, longest, width=500):
         self.link, self.spec, self.step, self.dwell, self.longest = link, spec, step, dwell, longest
         self.stops, self.i, self.dir, self.n = scan_stops(spec, step), -1, 1, 0
         self.hot, self.rng = {}, np.random.default_rng()
         self.freq, self.since, self.heard, self.peeked = 0, 0.0, 0.0, False
-        link.ask("M CW 1000")                   # wide enough to hear between stops
+        link.ask(f"M CW {width}")
         self.next(0.0)
 
     def next(self, now):
@@ -1762,7 +1840,7 @@ class LiveView:
         db = 10 * np.log10(np.abs(np.fft.rfft(fr, self.NFFT)[:, self.pick]) ** 2 + 1e-9)
         level = float(20 * np.log10(np.abs(x).max() + 1e-9)) if len(x) else -99.0
         if len(db):
-            mid = float(np.median(db))
+            mid = float(np.percentile(db, 65))      # part of the picture may be outside the radio's filter
             self.floor = mid if self.floor is None else .95 * self.floor + .05 * mid
             db = np.clip((db - self.floor + 1) * 8, 0, 255).astype(np.uint8)
         tidy = lambda cs: [[c, round(t, 2), round(p, 2), round(f, 1)] for c, t, p, f in cs]
@@ -1964,10 +2042,24 @@ def cmd_listen(a):
     sd = get_sounddevice()
     d, q = make_decoder(a), queue.Queue()
     learner = None
+    a.collect = a.collect or a.master
+    trainer = None
     if a.learn or a.collect:
         learner = Learner(d.model, a.model, a.folder, lambda m: print(f"\n{m}", flush=True), train=not a.collect)
         learner.decoder, d.learner = d, learner
+        learner.tell("0")
         threading.Thread(target=learner.run, daemon=True).start()
+    if a.master:
+        import subprocess
+        cmd = [sys.executable, os.path.abspath(__file__), "master", "--follow", "--hours", str(a.hours),
+               "--model", os.path.abspath(a.model), "--folder", os.path.abspath(a.folder)] + ["--improve"] * a.improve
+        if os.name == "nt":                      # its own window, so it does not write over the copy
+            trainer = subprocess.Popen(cmd, creationflags=subprocess.CREATE_NEW_CONSOLE)
+            print("Training is running in the second window.")
+        else:
+            out = open(os.path.join(a.folder, "master.log"), "a")
+            trainer = subprocess.Popen(cmd, stdout=out, stderr=out, start_new_session=True)
+            print(f"Training is running; its report is in {out.name}")
     if a.rig and not a.scan:
         sys.exit("--rig also needs --scan, for example --scan auto")
     rig, now, skip = None, 0.0, 0
@@ -1981,7 +2073,7 @@ def cmd_listen(a):
     print(f"Listening to {name} on {DEV}, about {a.delay + .5:.1f} seconds behind. Ctrl+C stops.\n")
     quiet = 0
     if a.rig:
-        rig = Scanner(RigLink(a.rig), a.scan, a.scan_step, a.dwell, a.stay)
+        rig = Scanner(RigLink(a.rig), a.scan, a.scan_step, a.dwell, a.stay, a.filter)
         print(f"Sweeping up and down {len(rig.stops)} stops: {a.scan}")
     view = LiveView(a, f"Listening to {name}") if a.window else None
     if view and DEV.type == "cuda":
@@ -2041,6 +2133,9 @@ def cmd_listen(a):
     finally:
         if learner:
             learner.stop.set()
+            learner.tell("stop")
+        if trainer and trainer.poll() is None:
+            print("The training window is saving its progress. Press Enter there when it has finished.")
         if view:
             view.close()
         if log:
@@ -2171,12 +2266,17 @@ def main():
     window(s)
     s.add_argument("--device", help="input number or name from the devices command")
     s.add_argument("--learn", action="store_true", help="keep learning from what it hears")
+    s.add_argument("--master", action="store_true",
+                   help="also train at full power, only while CW is being received")
+    s.add_argument("--hours", type=float, default=10, help="training time for --master; pauses do not count")
+    s.add_argument("--improve", action="store_true", help="with --master: improve the current network, not a bigger one")
     s.add_argument("--collect", action="store_true",
                    help="save what it hears for the master command, which can run at the same time")
     s.add_argument("--folder", default=os.path.join(HERE, "heard"), help="where learning clips are kept")
     s.add_argument("--rig", help="address of Hamlib rigctld, usually localhost:4532")
     s.add_argument("--scan", help="auto, all, band names (40m,20m), calling, w1aw, beacons, or MHz ranges")
-    s.add_argument("--scan-step", type=int, default=700, help="Hz between stops")
+    s.add_argument("--scan-step", type=int, default=400, help="Hz between stops")
+    s.add_argument("--filter", type=int, default=500, help="the radio's receive filter in Hz")
     s.add_argument("--stay", type=float, default=180, help="longest time on one station, seconds")
     s.add_argument("--dwell", type=float, default=12, help="seconds without Morse before moving on")
     s.add_argument("--log", help="also append the text to this file")
@@ -2204,6 +2304,8 @@ def main():
     s.add_argument("--hidden", type=int, default=384, help="network width")
     s.add_argument("--layers", type=int, default=3, help="network depth")
     s.add_argument("--improve", action="store_true", help="keep training the current network, not a new bigger one")
+    s.add_argument("--follow", action="store_true",
+                   help="train only while 'listen --collect' is receiving CW; pause after a minute without it")
     s.add_argument("--fresh", action="store_true", help="ignore earlier master progress")
     s.add_argument("--batch", type=int)
     s.add_argument("--workers", type=int)
