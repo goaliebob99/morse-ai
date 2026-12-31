@@ -57,7 +57,7 @@ class Registry:
     def adopt(self):
         """First run: take in the working network and any older copies lying beside it."""
         first = not self.data["models"]
-        here = self.current() if os.path.exists(self.live) else None
+        here = self.current(*([] if first else ["came with an update"])) if os.path.exists(self.live) else None
         if first:
             base = os.path.splitext(self.live)[0]
             for p, why in ((self.live + ".bak", "older copy (.bak)"), (base + "_before_master.pt", "copy from before master training")):

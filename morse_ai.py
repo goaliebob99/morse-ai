@@ -42,6 +42,7 @@ try:
 except ImportError:
     sys.exit("callsigns.py is missing. Copy it into the same folder as morse_ai.py.")
 try:
+    import airtest
     import combine
     from recorder import Archive, AudioInput, measure_snr, read_audio
     from registry import Registry
@@ -49,7 +50,7 @@ except ImportError as e:
     sys.exit(f"{e.name}.py is missing. Copy it into the same folder as morse_ai.py.")
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-VERSION = "17"
+VERSION = "18"
 DEFAULT_MODEL = os.path.join(HERE, "morse_model.pt")
 
 MORSE = {
@@ -269,6 +270,143 @@ def synth(rng, n, snr_lo, snr_hi, p=NORMAL, static=None):
     return x.astype(np.complex64), lab
 
 
+NAMES = ("TOM JACK DAVE BOB ERIC JIM SCOTT DAN BRUCE JEFF STAN TIM ALAN ED MARK MIKE JOHN BILL RICK STEVE RON KEN GARY LARRY "
+         "CHAS ANDY FRED HANK JOE PAUL PETE PHIL RAY ROB SAM TED VIC WALT ART BUD CARL DON DOUG FRANK GEO HAL IRA JAY KARL LEE "
+         "LOU MAX NEIL NICK OLE PAT RICH ROY SID TONY VAL WES YURI ANN BARB GENE GLEN GREG GUY HUGH IAN IVAN JAN").split()
+PLACES = "AL AZ CA CO CT FL GA IA ID IL IN KS KY LA MA MD ME MI MN MO MS MT NC ND NE NH NJ NM NV NY OH OK ON OR PA QC RI SC SD TN TX UT VA VT WA WI WV WY".split()
+
+
+def random_call(rng):
+    """A made-up callsign with the shapes heard on the bands."""
+    L, D = "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "0123456789"
+    pick = lambda s, k: "".join(s[i] for i in rng.integers(len(s), size=k))
+    r = rng.random()
+    if r < .6:                                   # United States: 1x2, 2x1, 1x3, 2x2, 2x3
+        a, b = ((1, 2), (2, 1), (1, 3), (2, 2), (2, 3))[rng.choice(5, p=[.27, .2, .3, .15, .08])]
+        c = pick("KNW", 1) if a == 1 else pick("KNWA", 1) + pick(L, 1)
+        c += pick(D, 1) + pick(L, b)
+    elif r < .72:
+        c = pick("V", 1) + pick("EAO", 1) + pick(D, 1) + pick(L, rng.integers(2, 4))
+    else:
+        c = pick(L + "23456789", 1) + pick(L, 1) + pick(D, 1) + pick(L, rng.integers(1, 4))
+    if rng.random() < .05:
+        c += "/" + (pick(D, 1) + pick(L, 2) * (rng.random() < .5) if rng.random() < .6 else rng.choice(["P", "QRP", "M"]))
+    return c
+
+
+def cut_number(rng, t):
+    return t.replace("0", "T").replace("9", "N") if rng.random() < .3 else t
+
+
+def contest_over(rng, call, other):
+    """One short transmission as sent in a contest. call: who is sending."""
+    pick = lambda *q: q[rng.integers(len(q))]
+    num = cut_number(rng, str(rng.integers(1, 3500)))
+    test = pick("CWT", "CWT", "TEST", "SST", "MST", "POTA", "NA", "WW", "FD")
+    r = rng.random()
+    if r < .27:
+        t = pick(f"CQ {test} {call}", f"CQ {test} {call} {call}", f"CQ {call} {call} {test}", f"{test} {call}", f"CQ {call} {call}",
+                 f"CQ TEST {call} {call}", f"CQ {call}", f"CQ CQ DE {call} {call} K")
+    elif r < .45:
+        t = pick(f"TU {call}", f"TU {call} {test}", f"R TU {call}", f"TU EE", f"73 {call}", f"HNY {call}", f"TU {call} {call}")
+    elif r < .62:
+        t = pick(call, call, f"{call} {call}", f"DE {call}")
+    elif r < .85:
+        info = pick(f"{pick(*NAMES)} {num}", f"{pick(*NAMES)} {num}", f"{pick(*NAMES)} {pick(*PLACES)}", f"5NN {num}", f"5NN {pick(*PLACES)}",
+                    f"5NN {int(rng.integers(1, 40)):02d}", f"{pick(*NAMES)} {random_call(rng)[:4]}")
+        t = pick(info, info, f"{other} {info}", f"{other} {info}", f"TU {info}", f"R {info}", f"{info} {info}")
+    elif r < .92:
+        t = pick("AGN", "AGN?", "NR?", "NAME?", "?", "CALL?", "QRZ?", f"{other}?", "R", "TU", f"{num} {num}")
+    else:
+        t = random_text(rng, int(rng.integers(3, 16))).strip()
+    return t
+
+
+def contest_band(rng, n, lo, p):
+    """Stations taking turns on one pitch, as on a run frequency: each at its own speed and strength, slightly off the
+    other's pitch, answering within moments. -> signal with 1.0 as the strength at 0 dB, and all that can be read of it."""
+    dur, t = n / BB_FS, -rng.uniform(0, 5) if rng.random() < .75 else rng.uniform(0, 3)
+    x, lab, time = np.zeros(n, complex), [], np.arange(n) / BB_FS
+    run = rng.uniform(lo, 24) if rng.random() < p["strong"] else rng.uniform(lo, lo + 12)
+    def station(snr):
+        wpm = float(np.clip(rng.normal(34, 5), 18, 48)) if rng.random() < .85 else rng.uniform(13, 30)
+        return dict(call=random_call(rng), snr=snr, wpm=wpm, off=rng.normal(0, 6), rough=rng.random() < p["rough"],
+                    word=rng.uniform(5, 8), gap=rng.uniform(2.7, 3.6), weight=rng.uniform(2.7, 3.4), rate=rng.uniform(.2, 5),
+                    k=rng.uniform(.8, 12), fade=rng.random() < p["fade"], quick=rng.uniform(1, 1.3) if rng.random() < .25 else 1)
+    host, guest, turn = station(run), None, rng.integers(2)
+    while t < dur:
+        if guest is None or rng.random() < .25:
+            guest = station(float(np.clip(run + rng.normal(0, 11), lo, 28)))
+        who, other = (host, guest) if turn == 0 else (guest, host)
+        turn = 1 - turn if rng.random() < .8 else turn
+        text = contest_over(rng, who["call"], other["call"])
+        iv, spans = key_text(rng, text, who["wpm"] * (who["quick"] if any(c.isdigit() for c in text) else 1),
+                             sloppy=rng.uniform(.1, .2) if who["rough"] else rng.choice([0, 0, .03]), weight=who["weight"],
+                             char_gap=who["gap"], word_gap=who["word"], bug=who["rough"] and rng.random() < .5)
+        end = t + iv[-1][1]
+        if end > 0:
+            amp = np.full(n, 10 ** (who["snr"] / 20))
+            if who["fade"]:                      # quick, deep dips inside a word
+                z = slow_noise(rng, n, BB_FS, who["rate"]) + 1j * slow_noise(rng, n, BB_FS, who["rate"])
+                amp = amp * np.minimum(np.abs(math.sqrt(who["k"] / (who["k"] + 1)) + z / math.sqrt(2 * (who["k"] + 1))), 2)
+            x += envelope(iv, -t, n, BB_FS) * amp * np.exp(2j * np.pi * who["off"] * time + 1j * rng.uniform(0, 6.28))
+            lab.append("".join(c for c, a, b in spans if t + a >= -.02 and t + b <= dur + .02).strip())
+        t = end + (rng.uniform(.12, .8) if rng.random() < .75 else rng.uniform(.8, 4))
+    return x, " ".join(" ".join(lab).split())
+
+
+BAND = dict(strong=.65, fade=.4, rough=.06, near=.55, near_hz=(24, 110), near_db=(-22, 8), agc=.6, tilt=.4, crash=.15, floor=.3, narrow=.6)
+
+
+def band_clip(rng, n, lo, p=BAND, static=None):
+    """A practice clip modelled on recordings of contests from the station this was written for (December 2026)."""
+    x, lab = contest_band(rng, n, lo, p)
+    t = np.arange(n) / BB_FS
+    x = x * np.exp(2j * np.pi * rng.uniform(-9, 9) * t)
+    for _ in range(rng.choice([1, 1, 2]) if rng.random() < p["near"] else 0):      # another frequency in use close by
+        y, _ = contest_band(rng, n, lo, p)
+        loud = lambda v: np.sqrt(np.mean(np.sort(np.abs(v) ** 2)[-n // 5:]) + 1e-12)
+        y = y * (loud(x) / loud(y)) * 10 ** (rng.uniform(*p["near_db"]) / 20)
+        x = x + y * np.exp(2j * np.pi * rng.uniform(*p["near_hz"]) * rng.choice([-1, 1]) * t)
+    npow = BB_FS / 2500
+    noise = (rng.standard_normal(n) + 1j * rng.standard_normal(n)) * math.sqrt(npow / 2)
+    if static is not None and lab and rng.random() < .5:
+        v = np.concatenate([static[i] for i in rng.integers(len(static), size=n // len(static[0]) + 2)])
+        v = v[(a := rng.integers(len(v) - n)):a + n]
+        noise = v * math.sqrt(npow / (np.mean(np.abs(v) ** 2) + 1e-12))
+    if rng.random() < p["floor"]:
+        noise = noise * 10 ** (rng.uniform(1, 3) * slow_noise(rng, n, BB_FS, rng.uniform(.1, 1)) / 20)
+    if rng.random() < p["crash"]:
+        for _ in range(rng.poisson(n / BB_FS * rng.uniform(.2, 2))):
+            a = rng.integers(n); k = min(n - a, int(rng.uniform(1, 60)))
+            noise[a:a + k] *= 1 + rng.uniform(1, 9) * np.exp(-3 * np.arange(k) / k)
+    x = x + noise
+    if rng.random() < p["narrow"]:               # the receive filter: a steep edge on one side
+        fr = np.fft.fftfreq(n, 1 / BB_FS) * rng.choice([-1, 1])
+        x = np.fft.ifft(np.fft.fft(x) * 10 ** (-np.clip((fr - rng.uniform(20, 120)) * rng.uniform(.3, 1.2), 0, 45) / 20))
+    if rng.random() < p["agc"]:                  # slow AGC: the noise sinks under a loud station and climbs back after it
+        e, g, fall = np.abs(x), np.empty(n), math.exp(-1 / (BB_FS * rng.uniform(.3, 3)))
+        rest = 10 ** (rng.uniform(-5, 10) / 20)  # below this strength the gain stays put
+        held = rest
+        for i, v in enumerate(np.maximum(e, rest).tolist()):
+            held = v if v > held else rest + (held - rest) * fall
+            g[i] = held
+        x = x / g ** rng.uniform(.5, 1)
+    return x.astype(np.complex64), lab
+
+
+def practice(rng, n, lo, harsh, static=None):
+    """One practice clip for the master command: half contests as recorded, half single stations in every difficulty."""
+    r = rng.random()
+    if r < .06:                                  # nobody there: silence has to be practised as well
+        return synth(rng, n, lo, lo + 24, dict(HARSH, empty=1, qrm=0), static)
+    if r < .53:
+        return band_clip(rng, n, max(lo, -14), BAND, static)
+    if rng.random() < .4:                        # strong ones too, or the easy letters are forgotten
+        return synth(rng, n, lo + 8, lo + 36, HARSH if rng.random() < harsh else NORMAL, static)
+    return synth(rng, n, lo, lo + (12 if lo <= -14 else 14), HARSH if rng.random() < harsh else NORMAL, static)
+
+
 # -------------------------------------------------------------------- network
 _window = torch.hann_window(WIN)
 
@@ -392,8 +530,7 @@ class HarshData(torch.utils.data.IterableDataset):
             static = ear.noise if len(ear.noise) >= 5 else None
             lo, share = float(self.level[0]), float(self.level[1])
             n = int(rng.uniform(5, 13) * BB_FS)
-            xs, ls = zip(*[synth(rng, n, lo, lo + (12 if lo <= -14 else 14),
-                                 HARSH if rng.random() < share else NORMAL, static) for _ in range(self.size)])
+            xs, ls = zip(*[practice(rng, n, lo, share, static) for _ in range(self.size)])
             yield torch.from_numpy(np.stack(xs)), ls
 
 
@@ -413,6 +550,16 @@ EXAM = [  # name, SNR range, conditions
 ]
 
 
+# Modelled on the contests recorded at the station, where the exam above had stopped telling networks apart.
+BAND_EXAM = [("Contest, strong", 4, dict(near=0, strong=1)), ("Contest, close neighbours", -4, dict(near=1, strong=1, near_db=(-10, 8))),
+             ("Contest, quick deep fading", -2, dict(fade=1, strong=1)), ("Contest, weak", -13, dict(strong=0)), ("Contest, everything", -10, {})]
+
+
+def read_batch(m, x):
+    with torch.no_grad():
+        return [ctc_chars(l) for l in m(features(torch.as_tensor(x).to(DEV))).cpu()]
+
+
 class Exam:
     """The same fixed questions every time, never used for practice."""
     def __init__(self, learner, count=64):
@@ -421,7 +568,13 @@ class Exam:
             rng = np.random.default_rng([2026, i])
             got = [synth(rng, 12 * BB_FS, lo, hi, dict(QUIET, **{**p, "empty": 0})) for _ in range(count)]
             self.parts.append((name, torch.from_numpy(np.stack([g[0] for g in got])), [g[1] for g in got]))
+        self.old = len(self.parts)
+        for i, (name, lo, p) in enumerate(BAND_EXAM):
+            rng = np.random.default_rng([2027, i])
+            got = [band_clip(rng, 12 * BB_FS, lo, dict(BAND, **p)) for _ in range(count)]
+            self.parts.append((name, torch.from_numpy(np.stack([g[0] for g in got])), [g[1] for g in got]))
         self.count, self.fixed = count, len(self.parts)
+        self.air = airtest.AirExam() if os.path.exists(airtest.FILE) else None
         self.radio(learner)
         rng = np.random.default_rng(77)
         self.empty = torch.from_numpy(np.stack([synth(rng, 12 * BB_FS, -10, 5, dict(HARSH, empty=1, qrm=0, junk=.5))[0]
@@ -454,14 +607,26 @@ class Exam:
 
     def score(self, result):
         made_up, real = result[0][:self.fixed], result[0][self.fixed:]
-        return float(np.mean([np.mean(made_up)] + real)) - .02 * result[1]
+        return float(np.mean([np.mean(made_up[:self.old]), np.mean(made_up[self.old:])] + real)) - .02 * result[1]
 
-    def card(self, now, new):
-        print(f"\n    {'EXAM (share of letters right)':34}{'in use':>8}{'new':>8}")
+    def on_air(self, m):
+        """Real contest recordings with known text. Decides nothing by itself, but a network that slips here is not saved."""
+        if not self.air:
+            return None
+        m.eval()
+        return self.air.summary(self.air.errors(lambda x: read_batch(m, x)))
+
+    def card(self, now, new, air=None, air_new=None):
+        print(f"\n    {'EXAM (share of letters right)':34}{'best yet':>8}{'new':>8}")
         for (name, _, _), a, b in zip(self.parts, now[0], new[0]):
             print(f"    {name:34}{a:8.1%}{b:8.1%}" + ("   better" if b > a + .01 else "   worse" if b < a - .01 else ""))
         print(f"    {'False letters a minute, no Morse':34}{now[1]:8.1f}{new[1]:8.1f}")
-        print(f"    {'OVERALL':34}{self.score(now):8.1%}{self.score(new):8.1%}\n", flush=True)
+        print(f"    {'OVERALL':34}{self.score(now):8.1%}{self.score(new):8.1%}")
+        if air:
+            for k, name in (("all", "REAL CONTESTS, all"), ("clear", "  clear signals"), ("hard", "  weak or crowded"),
+                            ("perfect", "  pieces without a mistake")):
+                print(f"    {name:34}{air[k]:8.1%}{air_new[k]:8.1%}")
+        print(flush=True)
 
 
 def tune_gpu(model, size):
@@ -540,18 +705,27 @@ def master(a):
     gpu = DEV.type == "cuda"
     if gpu:
         torch.set_float32_matmul_precision("high")
-    current = load_model(a.model)
+    reg = Registry(a.model)
+    start = reg.adopt()["id"]
+    if a.start:                                  # carry on from any network on file
+        try:
+            begin = reg.file(reg.find(a.start))
+        except ValueError as e:
+            sys.exit(str(e))
+        a.improve = True
+    current = load_model(begin if a.start else a.model)
     learner = Learner(current, a.model, a.folder, pseudo=a.pseudo)
-    start = Registry(a.model).adopt()["id"]
     trusted = sum(learner.kinds.get(k, 0) for k in Learner.TRUSTED)
     print(f"Clips in {a.folder}: {', '.join(f'{v} {k}' for k, v in sorted(learner.kinds.items())) or 'none'}. "
           + ("EXPERIMENT: also training on the program's own copy." if a.pseudo else
              f"Training on simulated signals, your radio's static and {trusted} verified clips."))
     folder = os.path.dirname(os.path.abspath(a.model))
-    ck_path = os.path.join(folder, "master_progress.pt")
+    ck_path = os.path.join(folder, f"master_progress_{a.start}.pt" if a.start else "master_progress.pt")
     print("Writing the exam...", flush=True)
     exam = Exam(learner, a.questions)
-    now = exam.sit(current)
+    now, air = exam.sit(current), exam.on_air(current)
+    if a.start:
+        print(f"Starting from {a.start}: exam {exam.score(now):.1%}" + (f", real contests {air['all']:.1%}" if air else ""))
     ck = None
     if os.path.exists(ck_path) and not a.fresh:
         ck = torch.load(ck_path, map_location="cpu", weights_only=True)
@@ -559,7 +733,7 @@ def master(a):
         model.load_state_dict(ck["model"])
         print(f"Carrying on from {ck['spent'] / 3600:.1f} hours of earlier master training (--fresh starts over)")
     elif a.improve:
-        model = load_model(a.model)
+        model = copy.deepcopy(current)
     else:
         model = MorseNet(a.hidden, a.layers)
     model.to(DEV)
@@ -598,7 +772,7 @@ def master(a):
     rng = np.random.default_rng()
     pieces, avg, waited, began, last, first = split, None, 0.0, time.time(), time.time(), step
     said, said_step, said_wait = time.time(), step, 0.0
-    peak, looked, reread, known = a.lr or (6e-4 if a.improve else 1e-3), 0.0, time.time(), len(learner.names)
+    peak, looked, reread, known = a.lr or (4e-4 if a.start else 6e-4 if a.improve else 1e-3), 0.0, time.time(), len(learner.names)
     stay_awake(True)
 
     def save():
@@ -639,8 +813,7 @@ def master(a):
 
     def check():
         """Exam time: save progress, take in new real signals, install if better."""
-        nonlocal now, current
-        nonlocal known
+        nonlocal now, current, air, known
         learner.refresh()
         before = len(learner.tests)
         fresh, known = len(learner.names) - known, len(learner.names)
@@ -650,18 +823,19 @@ def master(a):
         if len(learner.tests) != before:
             exam.radio(learner)
             now = exam.sit(current)
-        res = exam.sit(average)
-        exam.card(now, res)
+        res, air_new = exam.sit(average), exam.on_air(average)
+        exam.card(now, res, air, air_new)
         save()
         worst = min(b - a_ for a_, b in zip(now[0], res[0]))
-        if exam.score(res) <= exam.score(now) + .003 or worst < -.03:
+        if exam.score(res) <= exam.score(now) + .003 or worst < -.04 or (air and air_new["all"] < air["all"] - .004):
             return False
         got = candidate(average, a.model, "master training", dict(hidden=a.hidden, layers=a.layers, steps=step, hours=round(
-            (spent + time.time() - began) / 3600, 2), batch=size, improve=a.improve), dict(kinds=learner.kinds, pseudo_labels=a.pseudo))
-        print(f"SAVED a promising network as {got['id']}: training exam {exam.score(now):.1%} -> {exam.score(res):.1%}.\n"
+            (spent + time.time() - began) / 3600, 2), batch=size, improve=a.improve, start=a.start), dict(kinds=learner.kinds, pseudo_labels=a.pseudo))
+        print(f"SAVED a promising network as {got['id']}: training exam {exam.score(now):.1%} -> {exam.score(res):.1%}"
+              + (f", real contests {air['all']:.1%} -> {air_new['all']:.1%}" if air else "") + ".\n"
               f"The network in use ({start}) was not changed. To test it properly:  python morse_ai.py models test {got['id']}\n", flush=True)
         current = copy.deepcopy(average).eval()
-        now = res
+        now, air = res, air_new
         return True
 
     try:
@@ -3001,6 +3175,13 @@ def cmd_models(a):
         elif a.action == "test":
             import bench
             bench.compare(reg, here["id"], a.names[0] if a.names else here["id"], quick=a.quick)
+        elif a.action == "air":                  # every network, or those named, on real contests
+            exam = airtest.AirExam()
+            print(f"{len(exam.text)} pieces of real contests, {exam.length.sum()} letters\n          all   clear   weak or crowded   no mistake")
+            for m in [reg.find(n) for n in a.names] or reg.data["models"]:
+                net = load_model(reg.file(m))
+                r = exam.summary(exam.errors(lambda x: read_batch(net, x)))
+                print(f"{'>' if m['id'] == here['id'] else ' '} {m['id']:5}{r['all']:7.1%}{r['clear']:8.1%}{r['hard']:12.1%}{r['perfect']:16.0%}", flush=True)
         elif a.action == "shadow":               # both read the same recordings; only the difference is shown
             if len(a.names) < 2:
                 sys.exit("Usage: models shadow m2 recording.flac [more recordings]")
@@ -3591,7 +3772,7 @@ def main():
     s.add_argument("--n1mm-group", default=N1MM.GROUP, help="multicast address N1MM sends to")
     s.add_argument("--seconds", type=float, default=30)
     s = add("models", cmd_models, True)
-    s.add_argument("action", nargs="?", default="list", choices=["list", "test", "shadow", "use", "rollback"])
+    s.add_argument("action", nargs="?", default="list", choices=["list", "test", "air", "shadow", "use", "rollback"])
     s.add_argument("names", nargs="*", help="model, such as m2; for shadow also the recordings")
     s.add_argument("--quick", action="store_true", help="a short test, not enough to approve a model")
     s.add_argument("--force", action="store_true", help="use a model that has not passed the test")
@@ -3667,6 +3848,7 @@ def main():
     s.add_argument("wav"); s.add_argument("text")
     s.add_argument("--steps", type=int, default=100)
     s = add("master", cmd_master)
+    s.add_argument("--from", dest="start", metavar="NAME", help="carry on from this network, for example m11 (see: models)")
     s.add_argument("--hours", type=float, default=10)
     s.add_argument("--hidden", type=int, default=384, help="network width")
     s.add_argument("--layers", type=int, default=3, help="network depth")
