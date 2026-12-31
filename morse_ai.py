@@ -19,12 +19,14 @@ morse_ai.py - neural-network Morse (CW) decoder for weak signals.
   python morse_ai.py simulate "CQ DE W1AW" t.wav --snr -10    make a test signal
   python morse_ai.py learn clip.wav "CQ DE W1AW"   teach it from your own clip
   python morse_ai.py train --minutes 60 --resume   more practice on simulated signals
-  python morse_ai.py master --hours 10             full power: big network, hardest conditions
+  python morse_ai.py listen --collect --window     listen and save real signals for master to learn from
+  python morse_ai.py master --hours 10             full power: big network, your radio's signals and
+                                                   static, hardest conditions
 
 Output: UPPERCASE = confident, lowercase = best guess, treat with suspicion.
 SNR figures are key-down signal power against noise in a 2500 Hz bandwidth.
 """
-import argparse, base64, copy, csv, glob, json, math, os, queue, re, shutil, socket, sys, threading, time
+import argparse, base64, copy, csv, glob, json, math, os, queue, re, shutil, socket, sys, zlib, threading, time
 import numpy as np
 import torch
 import torch.nn as nn
@@ -167,7 +169,7 @@ HARSH = dict(NORMAL, fade=.6, fade_db=(3, 10), flutter=.4, floor=.6, floor_db=(2
 QUIET = {k: 0 if not isinstance(v, tuple) else v for k, v in NORMAL.items()}
 
 
-def synth(rng, n, snr_lo, snr_hi, p=NORMAL):
+def synth(rng, n, snr_lo, snr_hi, p=NORMAL, static=None):
     """One simulated radio clip at baseband, with its true text."""
     t = np.arange(n) / BB_FS
     if rng.random() < p["empty"]:
@@ -192,6 +194,12 @@ def synth(rng, n, snr_lo, snr_hi, p=NORMAL):
     snr = rng.uniform(snr_lo, snr_hi)
     npow = BB_FS / (2500 * 10 ** (snr / 10))
     noise = (rng.standard_normal(n) + 1j * rng.standard_normal(n)) * math.sqrt(npow / 2)
+    if static is not None and rng.random() < .5:     # real static recorded from this radio
+        v = np.concatenate([static[i] for i in rng.integers(len(static), size=n // len(static[0]) + 2)])
+        v = v[(a := rng.integers(len(v) - n)):a + n]
+        noise = v * (rng.choice([1, -1]) * math.sqrt(npow / (np.mean(np.abs(v) ** 2) + 1e-12)))
+        if rng.random() < .5:
+            noise = noise.conj()                 # mirrored in pitch: twice the variety
     if rng.random() < p["tilt"]:                 # hiss that is not flat across the band
         fr = np.fft.fftfreq(n)
         db = rng.uniform(-6, 6) * fr * 2 + rng.uniform(0, 3) * np.cos(
@@ -323,17 +331,23 @@ class SimData(torch.utils.data.IterableDataset):
 
 class HarshData(torch.utils.data.IterableDataset):
     """Practice for the master command: level[0] is the weakest signal, level[1] the harsh share."""
-    def __init__(self, size, level, seed):
-        self.size, self.level, self.seed = size, level, seed
+    def __init__(self, size, level, seed, folder):
+        self.size, self.level, self.seed, self.folder = size, level, seed, folder
 
     def __iter__(self):
         w = torch.utils.data.get_worker_info()
         rng = np.random.default_rng([self.seed, w.id if w else 0])
+        ear, checked = Learner(None, "", self.folder), time.time()
+        ear.clips, ear.tests = [], []            # helpers only need the static
         while True:
+            if time.time() - checked > 900:      # pick up what the radio has heard since
+                ear.refresh()
+                ear.clips, ear.tests, checked = [], [], time.time()
+            static = ear.noise if len(ear.noise) >= 5 else None
             lo, share = float(self.level[0]), float(self.level[1])
             n = int(rng.uniform(5, 13) * BB_FS)
             xs, ls = zip(*[synth(rng, n, lo, lo + (12 if lo <= -14 else 14),
-                                 HARSH if rng.random() < share else NORMAL) for _ in range(self.size)])
+                                 HARSH if rng.random() < share else NORMAL, static) for _ in range(self.size)])
             yield torch.from_numpy(np.stack(xs)), ls
 
 
@@ -360,12 +374,18 @@ class Exam:
             rng = np.random.default_rng([2026, i])
             got = [synth(rng, 12 * BB_FS, lo, hi, dict(QUIET, **{**p, "empty": 0})) for _ in range(count)]
             self.parts.append((name, torch.from_numpy(np.stack([g[0] for g in got])), [g[1] for g in got]))
-        if len(learner.tests) >= 2:
-            x, l = learner._batch(np.random.default_rng(5), learner.tests, learner.noise, count)
-            self.parts.append(("Your own radio, buried in noise", x, l))
+        self.count, self.fixed = count, len(self.parts)
+        self.radio(learner)
         rng = np.random.default_rng(77)
         self.empty = torch.from_numpy(np.stack([synth(rng, 12 * BB_FS, -10, 0, dict(HARSH, empty=1, qrm=0))[0]
                                                 for _ in range(count)]))
+
+    def radio(self, learner):
+        """Questions from real signals off your radio that were kept out of practice."""
+        self.parts = self.parts[:self.fixed]
+        if len(learner.tests) >= 2:
+            x, l = learner._batch(np.random.default_rng(5), learner.tests, learner.noise, self.count)
+            self.parts.append((f"YOUR RADIO, weakened ({len(learner.tests)} clips)", x, l))
 
     def read(self, m, x):
         out = []
@@ -376,6 +396,7 @@ class Exam:
 
     def sit(self, m):
         """Share right for each part, then false letters a minute on empty static."""
+
         m.eval()
         res = []
         for _, x, labels in self.parts:
@@ -384,9 +405,9 @@ class Exam:
         false = sum(len(g.replace(" ", "")) for g in self.read(m, self.empty)) / (len(self.empty) * .2)
         return res, false
 
-    @staticmethod
-    def score(result):
-        return float(np.mean(result[0])) - .02 * result[1]
+    def score(self, result):
+        made_up, real = result[0][:self.fixed], result[0][self.fixed:]
+        return float(np.mean([np.mean(made_up)] + real)) - .02 * result[1]
 
     def card(self, now, new):
         print(f"\n    {'EXAM (share of letters right)':34}{'in use':>8}{'new':>8}")
@@ -410,11 +431,10 @@ def cmd_master(a):
     current = load_model(a.model)
     learner = Learner(current, a.model, a.folder)
     folder = os.path.dirname(os.path.abspath(a.model))
-    ck_path, best_path = os.path.join(folder, "master_progress.pt"), os.path.join(folder, "master_best.pt")
+    ck_path = os.path.join(folder, "master_progress.pt")
     print("Writing the exam...", flush=True)
     exam = Exam(learner, a.questions)
     now = exam.sit(current)
-    del current
     ck = None
     if os.path.exists(ck_path) and not a.fresh:
         ck = torch.load(ck_path, map_location="cpu", weights_only=True)
@@ -428,12 +448,11 @@ def cmd_master(a):
     model.to(DEV)
     average = copy.deepcopy(model)               # smoothed copy: steadier than the raw one
     opt = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-3)
-    spent, step, best = 0.0, 0, -1.0
+    spent, step, ramp = 0.0, 0, .15 * a.hours * 3600
     if ck:
         average.load_state_dict(ck["average"]); opt.load_state_dict(ck["opt"])
-        spent, step, best = ck["spent"], ck["step"], ck["best"]
+        spent, step, ramp = ck["spent"], ck["step"], ck["ramp"]
         ck = None
-    warm = a.improve or spent > 0
     total = spent + a.hours * 3600
     size = a.batch or (256 if gpu else 32)
     cores = os.cpu_count() or 2
@@ -442,7 +461,7 @@ def cmd_master(a):
     seed = int(time.time())
     while True:
         try:
-            data = iter(torch.utils.data.DataLoader(HarshData(size, level, seed), batch_size=None, num_workers=workers,
+            data = iter(torch.utils.data.DataLoader(HarshData(size, level, seed, a.folder), batch_size=None, num_workers=workers,
                                                     pin_memory=gpu, prefetch_factor=4 if workers else None))
             break
         except (OSError, RuntimeError):          # not enough memory for that many helpers
@@ -452,29 +471,46 @@ def cmd_master(a):
     params = sum(p.numel() for p in model.parameters())
     print(f"Training a {params / 1e6:.1f} million parameter network on "
           f"{torch.cuda.get_device_name(0) if gpu else 'the CPU'}, {size} signals at a time, {workers} CPU helpers, "
-          f"{len(learner.clips)} clips from your radio.\nCtrl+C stops early and keeps the best version so far.", flush=True)
+          f"{len(learner.clips)} clips from your radio.\nCtrl+C stops early and keeps your progress.", flush=True)
     rng = np.random.default_rng()
     pieces, avg, waited, began, last, first = 1, None, 0.0, time.time(), time.time(), step
     peak = a.lr or (6e-4 if a.improve else 1e-3)
     stay_awake(True)
 
     def check():
-        nonlocal best
+        """Exam time: save progress, take in new real signals, install if better."""
+        nonlocal now, current
+        fresh = learner.refresh()
+        if fresh:
+            print(f"[{fresh} new recordings from your radio: now {len(learner.clips) + len(learner.tests)} signals, "
+                  f"{len(learner.noise)} stretches of static]")
+            exam.radio(learner)
+            now = exam.sit(current)
         res = exam.sit(average)
         exam.card(now, res)
-        if exam.score(res) > best:
-            best = exam.score(res)
-            save_model(average, best_path)
         cpu = lambda d: {k: v.cpu() for k, v in d.items()}
         torch.save(dict(model=cpu(model.state_dict()), average=cpu(average.state_dict()), opt=opt.state_dict(),
-                        spent=spent + time.time() - began, step=step, best=best), ck_path + ".tmp")
+                        spent=spent + time.time() - began, step=step, ramp=ramp), ck_path + ".tmp")
         os.replace(ck_path + ".tmp", ck_path)
+        worst = min(b - a_ for a_, b in zip(now[0], res[0]))
+        if exam.score(res) <= exam.score(now) + .003 or worst < -.03:
+            return False
+        old = os.path.splitext(a.model)[0] + "_before_master.pt"
+        if not os.path.exists(old):
+            shutil.copy(a.model, old)
+        save_model(average, a.model)
+        current = copy.deepcopy(average).eval()
+        print(f"INSTALLED a better model: overall {exam.score(now):.1%} -> {exam.score(res):.1%}. "
+              f"The one you started with is {os.path.basename(old)}\n", flush=True)
+        now = res
+        return True
 
     try:
         while (el := spent + time.time() - began) < total:
             q = el / total
-            level[0] = -16 if warm else 4 - 20 * min(1, q / .15)      # loud first, then deeper into the noise
-            level[1] = .5 if warm else .5 * min(1, max(0, q - .1) / .1)
+            grown = 1 if a.improve else min(1, el / ramp)
+            level[0] = 4 - 20 * grown            # loud first, then deeper into the noise
+            level[1] = .5 * max(0, 2 * grown - 1)
             lr = peak * min(1, (step - first + 1) / 500) * (.5 + .5 * math.cos(math.pi * q)) + 1e-6
             for g in opt.param_groups:
                 g["lr"] = lr
@@ -490,8 +526,10 @@ def cmd_master(a):
                     part = ctc_loss(model, x[i:i + k], labels[i:i + k]) * len(labels[i:i + k]) / len(labels)
                     part.backward()
                     loss += part.item()
-                if len(learner.clips) >= Learner.NEED and step % 4 == 0:
-                    (.25 * ctc_loss(model, *learner._batch(rng, learner.clips, learner.noise, max(8, k // 4)))).backward()
+                if len(learner.clips) >= Learner.NEED and grown > .4:
+                    # Real signals off your radio, in every step. The more there are, the more they count.
+                    real = ctc_loss(model, *learner._batch(rng, learner.clips, learner.noise, max(8, k // 4)))
+                    (min(.6, .1 + len(learner.clips) / 400) * real).backward()
             except torch.cuda.OutOfMemoryError:  # work through each batch in smaller pieces
                 opt.zero_grad()
                 torch.cuda.empty_cache()
@@ -521,18 +559,9 @@ def cmd_master(a):
         print("\nStopping early...")
     finally:
         stay_awake(False)
-    check()
-    final = load_model(best_path)
-    res = exam.sit(final)
-    worst = min(b - a_ for a_, b in zip(now[0], res[0]))
-    if exam.score(res) > exam.score(now) + .003 and worst > -.03:
-        keep_path = os.path.splitext(a.model)[0] + "_before_master.pt"
-        shutil.copy(a.model, keep_path)
-        save_model(final, a.model)
-        print(f"INSTALLED: overall {exam.score(now):.1%} -> {exam.score(res):.1%}. Your previous model is {keep_path}")
-    else:
-        print(f"Not installed: it does not beat your current model yet ({exam.score(now):.1%} against "
-              f"{exam.score(res):.1%}). Run the same command again to keep going from here.")
+    if not check():
+        print("The new network does not beat the model in use yet, so nothing was changed. "
+              "Run the same command again to carry on from here.")
 
 
 def train(a):
@@ -699,9 +728,10 @@ class Learner:
     noise, some of it recorded from your own band, and the network practises reading
     it. A new version is used only if it does better on clips held back for testing
     without getting worse on simulated signals."""
-    NEED, KEEP_MAX = 8, 600
+    NEED, KEEP_MAX, NOISE_MAX = 8, 5000, 1000
 
-    def __init__(self, model, path, folder, log=print):
+    def __init__(self, model, path, folder, log=print, train=True):
+        self.names, self.train = set(), train
         self.model, self.path, self.folder, self.log = model, path, folder, log
         self.lock = threading.Lock()
         self.clips, self.tests, self.noise = [], [], []
@@ -709,18 +739,32 @@ class Learner:
         self.stop = threading.Event()
         self.ref = None
         os.makedirs(folder, exist_ok=True)
-        for f in sorted(glob.glob(os.path.join(folder, "*.npz")))[-self.KEEP_MAX:]:
-            z = np.load(f)
-            self._file(z["x"], str(z["text"]))
+        self.refresh()
 
-    def _file(self, x, text):
+    def refresh(self):
+        """Read clips saved since last time, by this or another copy of the program."""
+        got = 0
+        for f in sorted(glob.glob(os.path.join(self.folder, "*.npz")))[-self.KEEP_MAX - self.NOISE_MAX:]:
+            name = os.path.basename(f)
+            if name in self.names:
+                continue
+            try:
+                with np.load(f) as z:
+                    self._file(z["x"].astype(np.complex64), str(z["text"]), name)
+                got += 1
+            except (OSError, ValueError, KeyError, EOFError):
+                pass                             # still being written: next time
+        return got
+
+    def _file(self, x, text, name):
         with self.lock:
+            self.names.add(name)
             if not text:
-                self.noise = (self.noise + [x])[-100:]
+                self.noise = (self.noise + [x])[-self.NOISE_MAX:]
                 return
             self.new += 1
-            if (len(self.clips) + len(self.tests)) % 5 == 4:
-                self.tests = (self.tests + [(x, text)])[-60:]
+            if zlib.crc32(name.encode()) % 5 == 0:       # one in five is only ever used for testing
+                self.tests = (self.tests + [(x, text)])[-200:]
             else:
                 self.clips = (self.clips + [(x, text)])[-self.KEEP_MAX:]
 
@@ -738,8 +782,12 @@ class Learner:
             text = ""
         else:
             return
-        self._file(x, text)
-        np.savez(os.path.join(self.folder, f"{time.time_ns()}.npz"), x=x, text=text)
+        name = f"{time.time_ns()}.npz"
+        self._file(x, text, name)
+        path = os.path.join(self.folder, name)
+        with open(path + ".tmp", "wb") as f:
+            np.savez(f, x=x.astype(np.complex64), text=text)
+        os.replace(path + ".tmp", path)
 
     def _bury(self, rng, x, noise):
         n = len(x)
@@ -803,9 +851,27 @@ class Learner:
             self.log(f"[practised on {len(clips)} clips: no improvement, kept the current model]")
 
     def run(self):
+        stamp = lambda: os.path.getmtime(self.path) if os.path.exists(self.path) else 0
+        seen, told, asked = stamp(), 0, time.time()
         while not self.stop.wait(1.0):
-            if self.ready():
+            if self.train and self.ready():
                 self.practise()
+                seen = stamp()
+            if self.train:
+                continue
+            if stamp() != seen:                  # the master command installed a better one
+                try:
+                    self.model = load_model(self.path)
+                except (OSError, RuntimeError, EOFError):
+                    continue
+                seen = stamp()
+                if self.decoder:
+                    self.decoder.model = self.model
+                self.log("[now using the improved model that master training just installed]")
+            n = len(self.clips) + len(self.tests)
+            if n >= told + 10 or (n > told and time.time() - asked > 600):
+                self.log(f"[saved from your radio so far: {n} real signals, {len(self.noise)} stretches of static]")
+                told, asked = n, time.time()
 
 
 def backup(path):
@@ -1898,8 +1964,8 @@ def cmd_listen(a):
     sd = get_sounddevice()
     d, q = make_decoder(a), queue.Queue()
     learner = None
-    if a.learn:
-        learner = Learner(d.model, a.model, a.folder, lambda m: print(f"\n{m}", flush=True))
+    if a.learn or a.collect:
+        learner = Learner(d.model, a.model, a.folder, lambda m: print(f"\n{m}", flush=True), train=not a.collect)
         learner.decoder, d.learner = d, learner
         threading.Thread(target=learner.run, daemon=True).start()
     if a.rig and not a.scan:
@@ -2105,6 +2171,8 @@ def main():
     window(s)
     s.add_argument("--device", help="input number or name from the devices command")
     s.add_argument("--learn", action="store_true", help="keep learning from what it hears")
+    s.add_argument("--collect", action="store_true",
+                   help="save what it hears for the master command, which can run at the same time")
     s.add_argument("--folder", default=os.path.join(HERE, "heard"), help="where learning clips are kept")
     s.add_argument("--rig", help="address of Hamlib rigctld, usually localhost:4532")
     s.add_argument("--scan", help="auto, all, band names (40m,20m), calling, w1aw, beacons, or MHz ranges")
