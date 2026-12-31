@@ -354,7 +354,7 @@ class Classifier:
             text = text.replace(" ", "")
             if len(text) > 1:
                 text = text.strip(".,=") or text
-            pieces = [text] if w.reading or joined else self.pieces(text, tr, follow, new)
+            pieces = [text] if w.reading or joined else self.pieces(text, tr, follow, new, w.conf)
             for p in pieces:
                 s = Seen(p, w.conf, w.text, t, self.burst)
                 s.joined = joined
@@ -378,7 +378,7 @@ class Classifier:
         return bool(s and (self.db.standing(s) in ("watch", "listed") or text in self.earlier
                            or (tr and sum(q.text == text for q in tr["seen"]) >= 2)))
 
-    def pieces(self, t, tr, follow="", new=()):
+    def pieces(self, t, tr, follow="", new=(), conf=1.0):
         """Undo missing spaces, K1ABC5NN or DEK9SAT. A word that reads well whole stays whole."""
         if t in WORDS or len(t) < 4 or self.known(t):
             return [t]
@@ -386,10 +386,12 @@ class Classifier:
         m = re.fullmatch(r"(R|TU|DE|BK)(5NN|599)", t)
         if m and (m.group(1) != "R" or cut_number(follow)):
             return list(m.groups())
+        if conf < .7 and re.fullmatch(r"[A-Z](5NN|599)", t) and cut_number(follow) and not self.known(t, tr):
+            return [t[0], t[1:]]                 # a doubtful scrap of a letter before 5NN 19
         if t[-1] == "K" and s and s.usual and (self.known(t[:-1], tr) or any(q.text == t[:-1] for q in list(new) + tr["seen"][-12:])):
             return [t[:-1], "K"]
         m = re.fullmatch(r"(.+/[0-9])([A-Z]{2})", t)
-        if m and self.db.standing(s) == "unknown" and t[-3:] != "3DA" and (h := parse_call(m.group(1))) and h.usual:
+        if m and s and self.db.standing(s) == "unknown" and t[-3:] != "3DA" and (h := parse_call(m.group(1))) and h.usual:
             return list(m.groups())              # W1AW/9IN: Indiana follows W1AW/9
         if (s and s.usual) or REPORT.fullmatch(t):
             return [t]
@@ -667,6 +669,8 @@ class Classifier:
             s.call_p, s.grid_p, s.number_p = chance(c), chance(g), chance(m)
             s.ambiguous = bool(s.shape and s.shape.full and s.grid) and abs(c - g) < 2.5
             s.label = "number" if m > c and m > g else "grid" if g > c and g > -2 else "call" if s.shape else "text"
+        # letters the decoder itself doubts may hint at a call, but never confirm one
+        self.clear = collections.Counter(s.text for s in seen if s.shape and s.conf >= .5)
         self.verdicts(tr, seen, extra, count, joins)
 
     def verdicts(self, tr, seen, extra, count, joins):
@@ -701,12 +705,12 @@ class Classifier:
                     del self.earlier[text]       # confirmed too soon: a better copy has turned up
                 if text in self.earlier:
                     r.need = 1
-                sure = r.p >= S.confirm and r.count >= r.need and count[text] >= 1 and not (r.ambiguous or r.part_of or r.twin)
+                sure = r.p >= S.confirm and self.clear[text] >= r.need and not (r.ambiguous or r.part_of or r.twin)
                 r.level = "confirmed" if sure else "probable" if r.p >= S.probable and not r.part_of else "candidate"
                 if r.partial and st not in ("watch", "listed"):
                     r.level = "candidate"
-                if r.p >= S.confirm and r.count < r.need:
-                    r.evidence = r.evidence + [(0.0, f"needs {r.need} clear copies to be confirmed, has {r.count}")]
+                if r.p >= S.confirm and self.clear[text] < r.need:
+                    r.evidence = r.evidence + [(0.0, f"needs {r.need} clear copies to be confirmed, has {self.clear[text]}")]
             else:
                 r.count = sum(s.grid == text for s in seen)
                 r.level = ("confirmed" if r.p >= S.confirm and not r.ambiguous else "probable" if r.p >= S.probable and not r.ambiguous

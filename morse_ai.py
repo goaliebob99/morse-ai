@@ -6,9 +6,8 @@ morse_ai.py - neural-network Morse (CW) decoder for weak signals.
   python morse_ai.py devices                       list audio inputs
   python morse_ai.py levels                        find which input has the radio on it
   python morse_ai.py listen [--device N]           decode the microphone or radio input
-  python morse_ai.py listen --learn                same, and keep learning from what it hears
-  python morse_ai.py listen --learn --rig localhost:4532 --scan auto
-                                                   tune up and down the ham bands, learning
+  python morse_ai.py listen --collect --rig localhost:4532 --scan auto
+                                                   tune up and down the ham bands, collecting signals
   python morse_ai.py contest --call K9SAT --n1mm   copy a contest alongside N1MM Logger+
   python morse_ai.py contests                      exchanges it understands: contests, POTA, clubs
   python morse_ai.py classify "CQ DE PA75HV"       why a word is taken for a callsign, a grid or neither
@@ -16,7 +15,7 @@ morse_ai.py - neural-network Morse (CW) decoder for weak signals.
                                                    (works with contest too)
   python morse_ai.py eartest                       your ears against the decoder, scored
   python morse_ai.py bands                         show the built-in CW frequencies
-  python morse_ai.py study band.wav                learn from a long recording, no transcript
+  python morse_ai.py models                        versions of the network: list, test, use, roll back
   python morse_ai.py decode recording.wav          decode a WAV file
   python morse_ai.py simulate "CQ DE W1AW" t.wav --snr -10    make a test signal
   python morse_ai.py learn clip.wav "CQ DE W1AW"   teach it from your own clip
@@ -25,10 +24,13 @@ morse_ai.py - neural-network Morse (CW) decoder for weak signals.
   python morse_ai.py master --hours 10             full power: big network, your radio's signals and
                                                    static, hardest conditions
 
+The original audio is recorded in the archive folder while it listens. Nothing it copies is taken for the
+truth, and the network in use only changes with the models command.
+
 Output: UPPERCASE = confident, lowercase = best guess, treat with suspicion.
 SNR figures are key-down signal power against noise in a 2500 Hz bandwidth.
 """
-import argparse, base64, copy, csv, glob, json, math, os, queue, re, shutil, socket, sqlite3, sys, zlib, threading, time
+import argparse, base64, copy, csv, glob, ipaddress, json, math, os, queue, re, socket, sqlite3, sys, zlib, threading, time
 import numpy as np
 import torch
 import torch.nn as nn
@@ -39,8 +41,14 @@ try:
     from callsigns import RANK, SENSITIVITY, Classifier, Settings, Word, explain, headline, parse_call, parse_grid
 except ImportError:
     sys.exit("callsigns.py is missing. Copy it into the same folder as morse_ai.py.")
+try:
+    from recorder import Archive, AudioInput, measure_snr, read_audio
+    from registry import Registry
+except ImportError as e:
+    sys.exit(f"{e.name}.py is missing. Copy it into the same folder as morse_ai.py.")
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+VERSION = "15"
 DEFAULT_MODEL = os.path.join(HERE, "morse_model.pt")
 
 MORSE = {
@@ -227,6 +235,9 @@ def synth(rng, n, snr_lo, snr_hi, p=NORMAL, static=None):
     if static is not None and rng.random() < .5:     # real static recorded from this radio
         v = np.concatenate([static[i] for i in rng.integers(len(static), size=n // len(static[0]) + 2)])
         v = v[(a := rng.integers(len(v) - n)):a + n]
+        if not lab:                              # "static" may hold CW too weak to be noticed. Scramble it, or it
+            k = np.fft.fft(v)                    # would teach the network to ignore just such signals.
+            v = np.fft.ifft(np.abs(k) * np.exp(2j * np.pi * rng.random(n)))
         noise = v * (rng.choice([1, -1]) * math.sqrt(npow / (np.mean(np.abs(v) ** 2) + 1e-12)))
         if rng.random() < .5:
             noise = noise.conj()                 # mirrored in pitch: twice the variety
@@ -420,7 +431,7 @@ class Exam:
         self.parts = self.parts[:self.fixed]
         if len(learner.tests) >= 2:
             x, l = learner._batch(np.random.default_rng(5), learner.tests, learner.noise, self.count)
-            self.parts.append((f"YOUR RADIO, weakened ({len(learner.tests)} clips)", x, l))
+            self.parts.append((f"VERIFIED CLIPS, weakened ({len(learner.tests)})", x, l))
 
     def read(self, m, x):
         out = []
@@ -529,7 +540,12 @@ def master(a):
     if gpu:
         torch.set_float32_matmul_precision("high")
     current = load_model(a.model)
-    learner = Learner(current, a.model, a.folder)
+    learner = Learner(current, a.model, a.folder, pseudo=a.pseudo)
+    start = Registry(a.model).adopt()["id"]
+    trusted = sum(learner.kinds.get(k, 0) for k in Learner.TRUSTED)
+    print(f"Clips in {a.folder}: {', '.join(f'{v} {k}' for k, v in sorted(learner.kinds.items())) or 'none'}. "
+          + ("EXPERIMENT: also training on the program's own copy." if a.pseudo else
+             f"Training on simulated signals, your radio's static and {trusted} verified clips."))
     folder = os.path.dirname(os.path.abspath(a.model))
     ck_path = os.path.join(folder, "master_progress.pt")
     print("Writing the exam...", flush=True)
@@ -572,7 +588,7 @@ def master(a):
     params = sum(p.numel() for p in model.parameters())
     print(f"Training a {params / 1e6:.1f} million parameter network on "
           f"{torch.cuda.get_device_name(0) if gpu else 'the CPU'}, {size} signals at a time, {workers} CPU helpers, "
-          f"{len(learner.clips)} clips from your radio.\nCtrl+C stops early and keeps your progress.", flush=True)
+          f"{len(learner.clips)} real clips.\nCtrl+C stops early and keeps your progress.", flush=True)
     split = tune_gpu(model, size) if gpu else 1
     t = time.time()
     print("Starting the helpers...", flush=True)
@@ -625,10 +641,12 @@ def master(a):
         nonlocal now, current
         nonlocal known
         learner.refresh()
+        before = len(learner.tests)
         fresh, known = len(learner.names) - known, len(learner.names)
         if fresh:
-            print(f"[{fresh} new recordings from your radio: now {len(learner.clips) + len(learner.tests)} signals, "
+            print(f"[{fresh} new clips from your radio: {len(learner.clips) + len(learner.tests)} usable for training, "
                   f"{len(learner.noise)} stretches of static]")
+        if len(learner.tests) != before:
             exam.radio(learner)
             now = exam.sit(current)
         res = exam.sit(average)
@@ -637,13 +655,11 @@ def master(a):
         worst = min(b - a_ for a_, b in zip(now[0], res[0]))
         if exam.score(res) <= exam.score(now) + .003 or worst < -.03:
             return False
-        old = os.path.splitext(a.model)[0] + "_before_master.pt"
-        if not os.path.exists(old):
-            shutil.copy(a.model, old)
-        save_model(average, a.model)
+        got = candidate(average, a.model, "master training", dict(hidden=a.hidden, layers=a.layers, steps=step, hours=round(
+            (spent + time.time() - began) / 3600, 2), batch=size, improve=a.improve), dict(kinds=learner.kinds, pseudo_labels=a.pseudo))
+        print(f"SAVED a promising network as {got['id']}: training exam {exam.score(now):.1%} -> {exam.score(res):.1%}.\n"
+              f"The network in use ({start}) was not changed. To test it properly:  python morse_ai.py models test {got['id']}\n", flush=True)
         current = copy.deepcopy(average).eval()
-        print(f"INSTALLED a better model: overall {exam.score(now):.1%} -> {exam.score(res):.1%}. "
-              f"The one you started with is {os.path.basename(old)}\n", flush=True)
         now = res
         return True
 
@@ -715,8 +731,7 @@ def master(a):
     finally:
         stay_awake(False)
     if not check():
-        print("The new network does not beat the model in use yet, so nothing was changed. "
-              "Run the same command again to carry on from here.")
+        print("No better network since the last one saved. Run the same command again to carry on from here.")
 
 
 def train(a):
@@ -755,9 +770,13 @@ def train(a):
         if step % 100 == 0:
             print(f"{el/60:6.1f} min  step {step:6d}  weakest {lo:5.1f} dB  loss {avg:.3f}", flush=True)
         if time.time() - last_save > 120:
-            save_model(model, a.model); last_save = time.time()
-    save_model(model, a.model)
-    print("saved", a.model)
+            save_model(model, a.model + ".training"); last_save = time.time()
+    save_model(model, a.model + ".training")
+    if not os.path.exists(a.model):              # the very first network
+        os.replace(a.model + ".training", a.model)
+        return print("saved", a.model)
+    print("Saved as", candidate(model, a.model, "train command", dict(minutes=a.minutes, hidden=a.hidden, resume=a.resume, seed=seed))["id"],
+          "for testing. The network in use was not changed.")
 
 
 # --------------------------------------------------------------- audio decoding
@@ -802,6 +821,16 @@ class PassBand:
         return ok if ok.sum() * (f[1] - f[0]) >= 80 else want
 
 
+def readable(chars, strict=False, known=False):
+    """Is there Morse in this window? On noise the network gives almost no letters at all, so two letters
+    with a fair chance between them are enough. strict: the rule used before version 15, which wants the
+    average letter to be more likely right than wrong, and so discards weak signals whole."""
+    p = [c[2] for c in chars if c[0] != " "]
+    if strict:
+        return sum(2 * q - 1 for q in p) >= 1.0
+    return len(p) >= 2 and sum(p) >= (.6 if known else .9)
+
+
 class Decoder:
     """Streaming decoder. Each stretch of audio is read with context on both sides."""
     WINDOW, STEP = 12.0, 0.5
@@ -814,6 +843,7 @@ class Decoder:
         self.tone = tone
         self.last, self.last_t = " ", -1.0
         self.LAG, self.learner = lag, learner
+        self.strict = False      # True: leave out copy the network itself doubts, as before version 15
         self.ahead = []          # newest letters, still guesses: (char, time, confidence, pitch)
 
     def now(self):
@@ -869,7 +899,7 @@ class Decoder:
                 mine = max(near, key=lambda i: score[i])
                 if score[mine] > 1.0 or score[best] < 3.0:
                     best = mine                 # stay with the station we have
-            elif score[best] < 1.0:
+            elif not readable(res[best], self.strict):
                 best = None
         if self.learner:
             i = 0 if best is None else best
@@ -907,16 +937,49 @@ def tonal(x):
     return p.max() > 3.0 * np.median(p)
 
 
+def whole_words(chars, seconds):
+    """The part of a window that holds only complete words: (text, start, end), or None. The window
+    usually cuts a letter at each end, and the network reads the stump as some other letter."""
+    gaps = [t for c, t, _ in chars if c == " "]
+    real = [t for c, t, _ in chars if c != " "]
+    a = 0.0 if real and real[0] > 2.0 else gaps[0] if gaps else None
+    b = seconds if real and real[-1] < seconds - 2.0 else gaps[-1] if gaps else None
+    if a is None or b is None or b - a < 2:
+        return None
+    text = " ".join("".join(c for c, t, _ in chars if a <= t <= b).split())
+    return (text, a, b) if len(text.replace(" ", "")) >= 6 else None
+
+
+def candidate(model, path, origin, config=None, data=None):
+    """Put a newly trained network in the registry. The one that decodes is left alone."""
+    reg = Registry(path)
+    parent = reg.current()["id"] if os.path.exists(path) else None
+    tmp = os.path.join(os.path.dirname(os.path.abspath(path)), "candidate.tmp")
+    save_model(model, tmp)
+    try:
+        return reg.add(tmp, origin, parent, dict(config or {}, program=VERSION), data)
+    finally:
+        os.remove(tmp)
+
+
 class Learner:
-    """Self-teaching. Copy that was strong enough to be sure about is buried in extra
-    noise, some of it recorded from your own band, and the network practises reading
-    it. A new version is used only if it does better on clips held back for testing
-    without getting worse on simulated signals."""
+    """The practice clips. Each carries a kind that says how far its text can be trusted:
+
+      operator, verified, controlled   somebody or something other than this program says what was sent
+      pseudo                           this program's own clear copy, whole words only
+      unverified                       this program's own copy from before version 15, never checked
+      rejected                         known to be wrong
+      noise                            nothing was heard
+
+    Training uses the first line. The program's own copy is never taken for the truth: it is used only
+    when an experiment asks for it (pseudo=True), and never in an exam."""
+    TRUSTED = {"operator", "verified", "controlled"}
     NEED, KEEP_MAX, NOISE_MAX = 8, 9000, 1000
     FILES, SAME = 10000, 25     # most clip files kept on disk (about 250 MB), and most with the same text
     IDLE = 60           # seconds without CW before all training stops
 
-    def __init__(self, model, path, folder, log=print, train=True, newest=None):
+    def __init__(self, model, path, folder, log=print, train=True, newest=None, pseudo=False):
+        self.pseudo, self.kinds, self.session, self.hz, self.mhz = pseudo, {}, time.strftime("%Y%m%d_%H%M%S"), 0.0, 0.0
         self.texts, self.newest, self.saved = {}, newest or self.FILES + 1000, 0
         self.names, self.train, self.last_cw, self.told_file = set(), train, 0.0, 0.0
         self.model, self.path, self.folder, self.log = model, path, folder, log
@@ -924,7 +987,7 @@ class Learner:
         self.clips, self.tests, self.noise = [], [], []
         self.new, self.next_t, self.next_noise, self.decoder = 0, {}, 0.0, None
         self.stop = threading.Event()
-        self.ref = None
+        self.ref, self.model_id = None, ""
         os.makedirs(folder, exist_ok=True)
         self.refresh()
 
@@ -937,23 +1000,36 @@ class Learner:
                 continue
             try:
                 with np.load(f) as z:
-                    self._file(z["x"].astype(np.complex64), str(z["text"]), name)
+                    kind = str(z["kind"]) if "kind" in z else "noise" if not str(z["text"]) else "unverified"
+                    group = str(z["group"]) if "group" in z else name
+                    span = tuple(z["span"]) if "span" in z else None
+                    self._file(z["x"].astype(np.complex64), str(z["text"]), name, kind, group, span)
                 got += 1
             except (OSError, ValueError, KeyError, EOFError):
                 pass                             # still being written: next time
         return got
 
-    def _file(self, x, text, name):
+    def _file(self, x, text, name, kind, group="", span=None):
         with self.lock:
             self.names.add(name)
             self.texts[name] = text
+            self.kinds[kind] = self.kinds.get(kind, 0) + 1
+            if kind == "rejected":
+                return
+            if span:                             # letters cut by the edges are not in the text, so silence them
+                x = x.copy()
+                x[:int(span[0] * BB_FS)] = 0
+                x[int(span[1] * BB_FS):] = 0
             if not text:
                 if tonal(x):                     # a weak signal is in there: it must not be used as static
                     return
                 self.noise = (self.noise + [x])[-self.NOISE_MAX:]
                 return
+            if kind not in self.TRUSTED and not self.pseudo:
+                return
             self.new += 1
-            if zlib.crc32(name.encode()) % 5 == 0:       # one in five is only ever used for testing
+            # Whole sessions of a station go one way or the other, so no exam question has a twin in practice.
+            if kind in self.TRUSTED and zlib.crc32(group.encode()) % 5 == 0:
                 self.tests = (self.tests + [(x, text)])[-200:]
             else:
                 self.clips = (self.clips + [(x, text)])[-self.KEEP_MAX:]
@@ -968,21 +1044,28 @@ class Learner:
         if len(x) < n:
             return
         x = x[:n] / (np.sqrt(np.mean(np.abs(x[:n]) ** 2)) + 1e-12)
-        letters = [c for c in chars if c[0] != " "]
+        letters, whole = [c for c in chars if c[0] != " "], None
         if len(letters) >= 8 and min(c[2] for c in chars) >= 0.9 and has_dashes(chars) \
                 and t >= self.next_t.get(round(pitch / 25), 0):
+            whole = whole_words(chars, Decoder.WINDOW)
+            if not whole:
+                return
             self.next_t[round(pitch / 25)] = t + Decoder.WINDOW
-            text = "".join(c[0] for c in chars).strip()
+            text = whole[0]
         elif not letters and t >= self.next_noise and self.active():
             self.next_noise = t + 2 * Decoder.WINDOW
             text = ""
         else:
             return
         name = f"{time.time_ns()}.npz"
-        self._file(x, text, name)
+        kind = "pseudo" if text else "noise"
+        calls = sorted(w for w in text.split() if is_call(w))
+        group = f"{self.session}/{calls[0] if calls else round(pitch / 25)}"
+        self._file(x, text, name, kind, group, whole and whole[1:])
         path = os.path.join(self.folder, name)
         with open(path + ".tmp", "wb") as f:
-            np.savez(f, x=x.astype(np.complex64), text=text)
+            np.savez(f, x=x.astype(np.complex64), text=text, kind=kind, group=group, model=self.model_id or "", hz=pitch, mhz=self.mhz,
+                     sure=min((c[2] for c in letters), default=0.0), **({"span": np.array(whole[1:])} if whole else {}))
         os.replace(path + ".tmp", path)
         self.saved += 1
         if self.saved % 100 == 0:
@@ -1087,12 +1170,8 @@ class Learner:
             opt.step()
         s1, r1 = measure(m)
         if r1 < 0.99 * r0 and s1 < 1.04 * self.ref:
-            backup(self.path)
-            save_model(m, self.path)
-            self.model = m
-            if self.decoder:
-                self.decoder.model = m
-            self.log(f"[learned from {len(clips)} clips: {1 - r1 / r0:.0%} better on held-back copy]")
+            got = candidate(m, self.path, "practice on clips", dict(steps=steps), dict(kinds=self.kinds, pseudo_labels=self.pseudo))
+            self.log(f"[practised on {len(clips)} clips: saved as {got['id']} for testing. The network in use was not changed]")
         else:
             self.log(f"[practised on {len(clips)} clips: no improvement, kept the current model]")
 
@@ -1113,16 +1192,11 @@ class Learner:
                 seen = stamp()
                 if self.decoder:
                     self.decoder.model = self.model
-                self.log("[now using the improved model that master training just installed]")
-            n = len(self.clips) + len(self.tests)
+                self.log("[the network was changed with the models command: now using it]")
+            n = sum(v for k, v in self.kinds.items() if k != "noise")
             if n >= told + 10 or (n > told and time.time() - asked > 600):
-                self.log(f"[saved from your radio so far: {n} real signals, {len(self.noise)} stretches of static]")
+                self.log(f"[clips from your radio so far: {n} signals (unverified copy, not used as truth), {len(self.noise)} stretches of static]")
                 told, asked = n, time.time()
-
-
-def backup(path):
-    if os.path.exists(path) and not os.path.exists(path + ".bak"):
-        shutil.copy(path, path + ".bak")
 
 
 HAM_WORDS = set(WORDS) | set(
@@ -1186,7 +1260,13 @@ def show(chars, threshold=0.7):
 
 
 def read_wav(path):
-    fs, x = wavfile.read(path)
+    if path.lower().endswith(".flac"):
+        try:
+            x, fs = read_audio(path)
+        except OSError as e:
+            sys.exit(str(e))
+    else:
+        fs, x = wavfile.read(path)
     if x.dtype.kind == "u":
         x = x.astype(np.float32) - 128
     x = x.astype(np.float32)
@@ -1225,12 +1305,17 @@ def cmd_gpu(a):
 
 
 def cmd_study(a):
-    lr = Learner(load_model(a.model), a.model, a.folder)
+    if not a.experimental:
+        sys.exit("The study command trains the network on its own copy, mistakes included, so it is switched off.\n"
+                 "Add --experimental to try it anyway. The result is only saved for testing.")
+    lr = Learner(load_model(a.model), a.model, a.folder, pseudo=True)
     for w in a.wav:
         d = Decoder(lr.model, a.tone, a.low, a.high, a.delay, lr)
         lr.next_t, lr.next_noise = {}, 0.0
         d.feed(read_wav(w), final=True)
         print(f"{w}: {len(lr.clips) + len(lr.tests)} clear clips and {len(lr.noise)} noise clips so far")
+    lr.tests = lr.clips[::5]
+    lr.clips = [c for i, c in enumerate(lr.clips) if i % 5]
     if len(lr.clips) < lr.NEED or not lr.tests:
         sys.exit("Not enough clear copy yet; it needs about 2 minutes of clearly readable Morse.")
     lr.IDLE = math.inf                           # working from recordings, not live
@@ -1459,7 +1544,7 @@ class MultiDecoder(Decoder):
     """Reads every Morse signal in the audio at once: your sidetone and each caller."""
     def __init__(self, *args, **kw):
         super().__init__(*args, **kw)
-        self.tracks, self.band = [], PassBand()
+        self.tracks, self.band, self.unread = [], PassBand(), []
 
     def reset(self):
         super().reset()
@@ -1482,13 +1567,14 @@ class MultiDecoder(Decoder):
         with torch.no_grad():
             lp = self.model(features(torch.from_numpy(bb).to(DEV))).cpu()
         res = [ctc_chars(l) for l in lp]
+        self.unread = []
         near = np.abs(np.stack([np.convolve(b, np.ones(12) / 12, "same") for b in bb]))
         loud = np.percentile(near, 90, axis=1)
         out, kept = [], []
         strong = [sum(k["n"] for k in self.tracks if k["f"] == f) >= 4 for f in tones]
         for i in sorted(range(len(tones)), key=lambda i: (not strong[i], -loud[i])):
             r = [c for c in res[i] if c[0] != " "]
-            if sum(2 * c[2] - 1 for c in r) < 1.0:
+            if not readable(r, self.strict, any(k["f"] == tones[i] for k in self.tracks)):
                 continue
             # A loud signal can be read again a little way off its pitch: drop that echo.
             if any(abs(tones[i] - tones[j]) < 95 and
@@ -1511,6 +1597,8 @@ class MultiDecoder(Decoder):
             self.ahead += [(c, a + t, p, k["f"]) for c, t, p in res[i]
                            if a + t >= until and not (c == k["last"] and a + t - k["last_t"] < .12)]
             k["lp"] = (a, lp[i])                 # kept so doubtful words can be re-read
+        self.unread = [f for i, f in enumerate(tones) if i not in kept and all(abs(f - tones[j]) > 40 for j in kept)
+                       and all(abs(f - k["f"]) > 40 for k in self.tracks)]
         if self.learner:
             for i in kept:
                 self.learner.offer(bb[i], res[i], end, tones[i])
@@ -1576,7 +1664,7 @@ class CallBook:
         cands += [c for c in self.recent if c not in cands and edit_distance(c, text) <= 3]
         if text not in cands:
             cands.append(text)
-        cands = [c for c in cands if len(c) < len(lp)]
+        cands = [c for c in cands if len(c) < len(lp) and all(q in C2I for q in c)]
         if not cands:
             return text, 0.0, False
         lp = lp.clone()
@@ -1616,6 +1704,11 @@ def refine(cs, track, book, numbers):
 
     split = []
     for text, conf, t0, t1 in toks:              # 5NN01 with no gap heard
+        after = next((q[0] for q in toks if q[2] >= t0 and q[3] > t1), "")
+        if conf < .7 and re.fullmatch(r"[A-Z](5NN|599)", text) and re.fullmatch(r"[0-9TNA]{1,4}", after) \
+                and not (book and text in book.recent):
+            split += [[text[0], conf, t0, t0], [text[1:], conf, t0, t1]]     # "w5nn 19": a scrap of a letter before 5NN 19
+            continue
         m = re.fullmatch(r"(5NN|599)([0-9TNA]{1,4})", text)
         split += [[m.group(1), conf, t0, t0], [m.group(2), conf, t0, t0]] if m else [[text, conf, t0, t1]]
     toks = split
@@ -1672,7 +1765,10 @@ def refine(cs, track, book, numbers):
 class N1MM:
     """Listens to N1MM Logger+ broadcasts: frequency, the call in the entry window, and
     logged contacts. It only receives; nothing is sent to N1MM or the radio."""
-    def __init__(self, port=12060):
+    GROUP = "224.0.0.1"
+
+    def __init__(self, port=12060, group=None):
+        self.port, self.group, self.began, self.warned = port, group or self.GROUP, time.time(), False
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
@@ -1681,20 +1777,40 @@ class N1MM:
             sys.exit(f"Cannot listen on UDP port {port} ({e}). Close the other program using it, or give "
                      "N1MM a second address such as 127.0.0.1:12061 and use --n1mm-port 12061.")
         self.sock.setblocking(False)
-        self.freq, self.seen = 0.0, False
+        self.freq, self.seen, self.sender = 0.0, False, ""
+        # N1MM may send to a multicast group. Join it on every network card: with Dante there are often two,
+        # and Windows would pick one by itself.
+        try:
+            cards = socket.gethostbyname_ex(socket.gethostname())[2]
+        except OSError:
+            cards = []
+        self.joined = []
+        for ip in dict.fromkeys(["0.0.0.0"] + cards):
+            try:
+                self.sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, socket.inet_aton(self.group) + socket.inet_aton(ip))
+                self.joined.append(ip)
+            except OSError:
+                pass                             # already joined through another card, or a card that cannot
 
     def poll(self):
         """Returns events: ("freq", MHz), ("lookup", call), ("logged", call, band)."""
         ev = []
         while True:
             try:
-                data = self.sock.recvfrom(65535)[0].decode("utf-8", "replace")
+                data, who = self.sock.recvfrom(65535)
+                data = data.decode("utf-8", "replace")
             except (BlockingIOError, ConnectionResetError):
+                if not self.seen and not self.warned and time.time() - self.began > 30:
+                    self.warned = True
+                    print(f"[nothing from N1MM yet on UDP port {self.port}. Decoding goes on without it. "
+                          "To check:  python morse_ai.py n1mm]", flush=True)
                 return ev
             tag = re.search(r"<(RadioInfo|lookupinfo|contactinfo)\b", data, re.I)
             if not tag:
                 continue
-            self.seen = True
+            if not self.seen:
+                print(f"[N1MM heard from {who[0]}]", flush=True)
+            self.seen, self.sender = True, who[0]
 
             def field(name):
                 m = re.search(rf"<{name}>([^<]*)</{name}>", data, re.I)
@@ -1710,6 +1826,27 @@ class N1MM:
             elif field("call"):
                 call = field("call").upper()
                 ev.append(("lookup", call) if kind == "lookupinfo" else ("logged", call, band_of(self.freq)))
+
+
+def cmd_n1mm(a):
+    """Shows what arrives from N1MM Logger+."""
+    radio = N1MM(a.n1mm_port, a.n1mm_group)
+    print(f"Listening for N1MM on UDP port {a.n1mm_port}, multicast {radio.group}, for {a.seconds:g} seconds.\n"
+          "On the N1MM computer, turn the radio's dial and type a callsign.\n")
+    radio.warned, end = True, time.time() + a.seconds
+    while time.time() < end:
+        for e in radio.poll():
+            print({"freq": "Radio frequency: {} MHz", "lookup": "Callsign typed: {}", "logged": "Logged: {}"}[e[0]].format(
+                f"{e[1]:.4f}" if e[0] == "freq" else e[1]), flush=True)
+        time.sleep(.05)
+    print("\nN1MM is getting through." if radio.seen else f"""
+Nothing arrived. Things to check:
+ 1. In N1MM: Config > Configure Ports, Mode Control, Audio, Other > Broadcast Data. Radio and Contacts must be ticked, each
+    with the address {radio.group}:{a.n1mm_port}
+ 2. Windows Firewall on THIS computer: allow Python for private networks, and make sure this network is set to Private.
+ 3. Both computers must be on the same network: {radio.group} does not cross a router.
+ 4. If it still fails, put this computer's own address in N1MM instead of {radio.group}. It is one of:
+    {', '.join(ip for ip in radio.joined if ip != '0.0.0.0') or 'see the ipconfig command'}""")
 
 
 def find_call_list():
@@ -2046,6 +2183,14 @@ class ContestX(Contest):
                 cq = tu = False
             elif t not in tags and t not in FLUFF:
                 segs[-1][2].append((t, c))
+        # "CQ T5T K9SAT K9SAT TEST": the call sent twice is the one calling; the other was a word misread
+        k = next((k for k, q in enumerate(segs) if q[0] and q[3]), None)
+        if k is not None and k + 1 < len(segs):
+            times = [t for t, _ in toks]
+            other = segs[k + 1]
+            if times.count(segs[k][0]) == 1 and (times.count(other[0]) > 1 or other[0] == self.my) and not segs[k][2]:
+                other[3] = True
+                del segs[k]
         for call, conf, rest, after_cq, after_tu in segs:
             me = call is not None and self.is_me(call, conf)
             if call and after_cq:
@@ -2323,7 +2468,8 @@ h2{font-size:13px;font-weight:600;color:var(--dim);margin:0 0 6px}
 .sig{display:grid;grid-template-columns:70px 1fr;gap:12px;padding:5px 0;border-bottom:1px solid var(--line);align-items:baseline}
 .hz{color:var(--dim);font-variant-numeric:tabular-nums}
 .txt{font:20px/1.4 Consolas,"DejaVu Sans Mono",monospace;overflow-wrap:anywhere;min-height:1.4em}
-.txt .lo{color:#b3bdc7}.txt .g{color:#7c8896}
+.txt .lo{color:#d9b96c}.txt .un{color:#b98a7c;border-bottom:1px dotted #b98a7c}.txt .g{color:#7c8896}
+#key{color:var(--dim);font-size:13px;margin:0 0 6px}#key .lo{color:#d9b96c}#key .un{color:#b98a7c;border-bottom:1px dotted #b98a7c}#key b{color:var(--text);font-weight:400}
 main.solo .txt{font-size:26px}
 #card{min-height:104px;padding-bottom:10px;margin-bottom:10px;border-bottom:1px solid var(--line)}
 #who{font:600 40px/1.15 Consolas,"DejaVu Sans Mono",monospace;color:var(--call)}
@@ -2344,7 +2490,7 @@ main.solo .txt{font-size:26px}
 <span id="lev">Audio level <span id="bar"><span id="fill" style="display:block"></span></span><span id="lvtxt"></span></span></header>
 <div id="fall"><canvas id="w"></canvas><canvas id="o"></canvas></div>
 <div id="do" hidden><b id="dh"></b><span id="dd"></span></div>
-<main id="m"><section><h2>Copying now</h2><div id="sigs"></div></section>
+<main id="m"><section><h2>Copying now</h2><p id="key"><b>CLEAR</b> &nbsp;<span class="lo">probable</span> &nbsp;<span class="un">uncertain</span></p><div id="sigs"></div></section>
 <section id="right"><div id="card"><h2>Station</h2><div id="who">&nbsp;</div><div id="sent"></div><div id="note"></div></div>
 <div id="board" hidden><h2>Callsigns and grids. Select one to see why.</h2>
 <div class="confirmed"><h3>Confirmed <i></i></h3><div id="b_confirmed"></div></div>
@@ -2382,7 +2528,7 @@ function live(m){for(const l of m.chars){const s=sig(l[3]);const last=s.chars[s.
  const solo=$('m').className=='solo',cap=solo?600:$('m').className?220:90;
  sigs=sigs.filter(s=>{if(m.t-s.seen>(solo?120:$('m').className?45:20)){s.el.remove();return false}return true});
  for(const s of sigs){s.chars=s.chars.slice(-cap);s.hz.textContent=Math.round(s.f)+' Hz';s.tx.textContent='';let run='',cl=null;
-  for(const l of s.chars){const c=l[2]<.7&&l[0]!=' '?'lo':'';if(c!==cl&&run){span(s.tx,run,cl);run=''}cl=c;run+=c?l[0].toLowerCase():l[0]}
+  for(const l of s.chars){const c=l[0]==' '||l[2]>=.7?'':l[2]>=.4?'lo':'un';if(c!==cl&&run){span(s.tx,run,cl);run=''}cl=c;run+=c?l[0].toLowerCase():l[0]}
   if(run)span(s.tx,run,cl);if(s.g.length)span(s.tx,s.g.join(''),'g')}}
 function hist(cls,parts){const d=document.createElement('div');if(cls)d.className=cls;parts.forEach(p=>span(d,p[0],p[1]));$('hist').prepend(d);while($('hist').children.length>200)$('hist').lastChild.remove()}
 function note(t,w){$('note').textContent=t;$('note').className=w?'warn':''}
@@ -2437,15 +2583,27 @@ class LiveView:
         self.hello["sensitivity"] = a.engine.set.name if getattr(a, "engine", None) else ""
         view = self
 
+        share = getattr(a, "share_window", False)
+
         class Handler(http.server.BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
+
+            def welcome(self):
+                """This computer always; with --share-window also others on the home network, by number only."""
+                host = self.headers.get("Host", "").rsplit(":", 1)[0]
+                if host in ("127.0.0.1", "localhost"):
+                    return True
+                try:
+                    ipaddress.IPv4Address(host)
+                    return share and ipaddress.ip_address(self.client_address[0]).is_private
+                except ValueError:
+                    return False
 
             def log_message(self, *args):
                 pass
 
             def do_GET(self):
-                host = self.headers.get("Host", "").rsplit(":", 1)[0]
-                if host not in ("127.0.0.1", "localhost") or self.path not in ("/", "/events"):
+                if not self.welcome() or self.path not in ("/", "/events"):
                     return self.send_error(404)
                 self.close_connection = True
                 self.send_response(200)
@@ -2484,7 +2642,7 @@ class LiveView:
                 host = self.headers.get("Host", "")
                 self.close_connection = True
                 n = self.headers.get("Content-Length", "")
-                if host.rsplit(":", 1)[0] not in ("127.0.0.1", "localhost") or self.path != "/sensitivity" \
+                if not self.welcome() or self.path != "/sensitivity" \
                         or self.headers.get("Origin") != f"http://{host}" or not n.isdigit() or int(n) > 100:
                     return self.send_error(404)
                 level = self.rfile.read(int(n)).decode("ascii", "ignore")
@@ -2500,7 +2658,7 @@ class LiveView:
 
         for port in (a.window_port, 0):
             try:
-                self.server = Server(("127.0.0.1", port), Handler)
+                self.server = Server(("0.0.0.0" if share else "127.0.0.1", port), Handler)
                 break
             except OSError:
                 if not port:
@@ -2508,6 +2666,15 @@ class LiveView:
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.url = f"http://127.0.0.1:{self.server.server_address[1]}/"
         print(f"Live window: {self.url}")
+        if share:
+            try:
+                cards = socket.gethostbyname_ex(socket.gethostname())[2]
+            except OSError:
+                cards = []
+            port = self.server.server_address[1]
+            cards = [ip for ip in cards if not ip.startswith("127.")] or ["(this computer's IPv4 address, from ipconfig)"]
+            print("From another computer on your network:  " + "  or  ".join(f"http://{ip}:{port}/" for ip in cards)
+                  + "\nIf it does not open there, allow Python through Windows Firewall on this computer.")
         try:
             webbrowser.open(self.url)
         except Exception:
@@ -2565,27 +2732,54 @@ class LiveView:
         self.server.shutdown()
 
 
-def audio_source(a, what):
-    """Yield (block at AUDIO_FS, seconds) from the sound card until Ctrl+C."""
-    sd, q = get_sounddevice(), queue.Queue()
-    dev = int(a.device) if a.device and a.device.isdigit() else a.device
-    info = sd.query_devices(dev, "input")
-    fs = int(info["default_samplerate"])
-    g = math.gcd(fs, AUDIO_FS)
-    print(f"{what} {info.get('name', 'default input')} on {DEV}. Ctrl+C stops.\n")
-    quiet = 0
-    mono = LoudestChannel()
-    with sd.InputStream(device=dev, samplerate=fs, channels=input_channels(info), blocksize=fs // 4,
-                        callback=lambda x, n, t, s: q.put(mono(x))):
-        while True:
-            try:
-                x = q.get(timeout=0.5)
-            except queue.Empty:
-                continue
-            quiet = quiet + 1 if np.abs(x).max() < 1e-4 else 0
-            if quiet == 40:
+def open_input(a):
+    """The sound card, with the original audio going to the archive unless --no-archive was given."""
+    sd = get_sounddevice()
+    inp = AudioInput(sd, a.device, AUDIO_FS, LoudestChannel(), input_channels)
+    if not a.no_archive:
+        reg = Registry(a.model).adopt()
+        try:
+            inp.archive = Archive(a.archive, a.archive_gb, dict(
+                inp.describe(), receiver="Yaesu FTDX10 (as configured)", receiver_filter_hz=getattr(a, "filter", 500), program=VERSION,
+                network=reg["id"], network_sha256=reg["sha256"][:12],
+                settings=dict(delay=a.delay, low=a.low, high=a.high, show=a.show)), say=lambda m: print(m, flush=True))
+        except OSError as e:
+            print(f"Not recording: {e}")
+        else:
+            print(f"Recording the original audio in {a.archive}: {inp.archive.used / 1e9:.1f} of at most {a.archive_gb:g} GB used."
+                  + ("" if soundfile_ready() else "  For files a quarter of the size:  pip install soundfile"))
+    if inp.api == "MME":
+        print("Note: this input goes through Windows' oldest sound system (MME), which may alter the audio slightly. The devices\n"
+              "command also lists the same input under WASAPI; its number is the better choice if it works for you.")
+    return inp
+
+
+def soundfile_ready():
+    import recorder
+    return recorder.soundfile is not None
+
+
+def audio_source(a, inp, what):
+    """Yield audio at AUDIO_FS from the sound card until Ctrl+C."""
+    print(f"{what} {inp.name} on {DEV}. Ctrl+C stops.\n")
+    quiet = 0.0
+    with inp:
+        for x in inp.blocks():
+            was, quiet = quiet, quiet + len(x) / AUDIO_FS if np.abs(x).max() < 1e-4 else 0.0
+            if was < 10 <= quiet:
                 print(NO_SOUND)
-            yield sps.resample_poly(x, AUDIO_FS // g, fs // g)
+            yield x
+
+
+def closing_report(inp):
+    if inp.archive:
+        ppm = inp.clock_error()
+        if ppm is not None:
+            inp.archive.event("clock", None, error_ppm=ppm)
+        inp.archive.close()
+        print(f"Original audio saved: {inp.archive.used / 1e9:.2f} GB in {inp.archive.folder}")
+    if inp.gaps or inp.reopened or inp.clipped:
+        print(f"Audio problems: {inp.gaps} interruptions, {inp.reopened} reconnections, {inp.clipped} overloaded samples")
 
 
 def make_engine(a, calls=()):
@@ -2596,7 +2790,10 @@ def make_engine(a, calls=()):
         if os.path.isdir(a.lists):
             db.add_folder(a.lists)
         for p in calls:
-            db.add_calls(p)
+            if os.path.exists(p):
+                db.add_calls(p)
+            else:                                # helpful, but no reason not to start
+                print(f"{p} was not found, so it is not used. Put it in {a.lists} and it is picked up by itself.")
         for p in a.patterns or ():
             db.add_patterns(p)
         for p in a.watch or ():
@@ -2607,10 +2804,45 @@ def make_engine(a, calls=()):
     return engine
 
 
+def keying(text):
+    """Units of key-down time and of all time in this text."""
+    on = sum(1 if e == "." else 3 for c in text if c != " " for e in MORSE.get(c, ""))
+    whole = sum(DITS[c] + 3 for c in text if c in DITS and c != " ") + 4 * text.strip().count(" ") - 3
+    return on, max(1, whole)
+
+
+def measure(d, cs, hz):
+    """Speed and signal-to-noise of one burst: wpm, and dB in 2500 Hz and in 500 Hz. What cannot be measured is left out."""
+    text = "".join(c for c, _, _ in cs).strip()
+    real, out = [(c, t) for c, t, _ in cs if c != " "], {}
+    gaps = [(t - u) / (DITS[c] + 3) for (_, u), (c, t) in zip(real, real[1:]) if t > u]
+    if len(gaps) >= 4:
+        out["wpm"] = round(1.2 / float(np.median(gaps)))
+    x = d.buf[max(0, int((cs[0][1] - d.t0 - .2) * AUDIO_FS)):max(0, int((cs[-1][1] - d.t0 + .2) * AUDIO_FS))]
+    on, whole = keying(text)
+    got = measure_snr(x, AUDIO_FS, hz, on / whole) if len(real) >= 5 else None
+    if got:
+        out["snr_2500"], out["snr_500"] = got
+    return out
+
+
+def trouble(what):
+    """A fault in understanding one line must not stop reception: note it and carry on."""
+    import traceback
+    if trouble.count < 20:
+        with open(os.path.join(HERE, "errors.txt"), "a", encoding="utf-8") as f:
+            f.write(f"\n--- {time.strftime('%Y-%m-%d %H:%M:%S')} version {VERSION}: {what}\n{traceback.format_exc()}")
+        print("[a fault was noted in errors.txt and that line skipped. Decoding goes on. Please send that file along.]", flush=True)
+    trouble.count += 1
+
+
+trouble.count = 0
+
+
 class Judge:
     """Shows the callsign verdicts, and keeps the untouched text and the spots on file."""
-    def __init__(self, a, engine, view=None):
-        self.engine, self.view, self.why = engine, view, a.explain
+    def __init__(self, a, engine, view=None, d=None):
+        self.engine, self.view, self.why, self.a, self.d, self.unread = engine, view, a.explain, a, d, {}
         self.raw = open(a.raw, "a", encoding="utf-8") if a.raw else None
         self.spot = open(a.spots, "a", encoding="utf-8") if a.spots else None
         self.spotted = {}
@@ -2622,8 +2854,38 @@ class Judge:
                                            text="".join(c for c, _, _ in cs), sure=[round(float(p), 2) for _, _, p in cs],
                                            **({"note": note} if note else {}))) + "\n")
             self.raw.flush()
+        try:
+            self.keep(cs, hz, note)
+        except Exception:
+            trouble("notes for the recording")
+
+    def keep(self, cs, hz, note):
+        inp = getattr(self.a, "input", None)
+        if inp and inp.archive:
+            shift = inp.end - self.d.now()       # from the decoder's clock to the recording's
+            info = measure(self.d, cs, hz)
+            real = [p for c, _, p in cs if c != " "]
+            inp.archive.signal(cs[0][1] + shift, cs[-1][1] + shift, hz=round(hz), text="".join(c for c, _, _ in cs).strip(),
+                               sure=[round(float(p), 2) for _, _, p in cs], doubtful=bool(real) and min(real) < .7, **info,
+                               **({"note": note} if note else {}))
+
+    def missed(self):
+        """Notes in the recording where a steady tone is present that nothing could be read from."""
+        inp = getattr(self.a, "input", None)
+        if not (inp and inp.archive):
+            return
+        for f in self.d.unread:
+            k = next((k for k in self.unread if abs(k - f) < 15), round(f))
+            n, last, _ = self.unread.get(k, (0, 0, 0))
+            now = self.d.now()
+            if now - last > 60:
+                n = 0
+            self.unread[k] = (n + 1, now, f)
+            if n + 1 == 16:                      # some eight seconds of it
+                inp.archive.event("unread tone", inp.end - 8, hz=round(f))
 
     def show(self, mhz=0.0):
+        self.missed()
         if self.view and self.view.want:
             self.engine.choose(self.view.want)
             self.view.send("sensitivity", False, level=self.view.want)
@@ -2666,6 +2928,55 @@ def cmd_classify(a):
         print(f"{headline(r)}\n{explain(r)}")
 
 
+def cmd_models(a):
+    """List the networks, test them, and choose which one decodes."""
+    reg = Registry(a.model)
+    here = reg.adopt()
+    try:
+        if a.action == "list":
+            for m in reg.data["models"]:
+                best = m["scores"][-1] if m["scores"] else None
+                print(f"{'>' if m['id'] == here['id'] else ' '} {m['id']:5} {m['added']}  {m['origin']}"
+                      + (f", from {m['parent']}" if m["parent"] else "")
+                      + (f"\n        {best['set']}: {best['summary']}" if best else "\n        not tested yet"))
+            print("\n> marks the one in use.")
+        elif a.action == "test":
+            import bench
+            bench.compare(reg, here["id"], a.names[0] if a.names else here["id"], quick=a.quick)
+        elif a.action == "shadow":               # both read the same recordings; only the difference is shown
+            if len(a.names) < 2:
+                sys.exit("Usage: models shadow m2 recording.flac [more recordings]")
+            shadow(reg, here, reg.find(a.names[0]), a.names[1:], a)
+        elif a.action == "use":
+            m = reg.find(a.names[0]) if a.names else sys.exit("Which one? For example: models use m2")
+            import bench
+            ok, why = bench.verdict(reg, here["id"], m["id"])
+            if not ok and not a.force:
+                sys.exit(f"Not changed: {why}\nAdd --force to use it anyway.")
+            old, new = reg.use(m["id"], "forced" if not ok else why)
+            print(f"Now using {new['id']} instead of {old['id']}. To go back:  python morse_ai.py models rollback")
+        elif a.action == "rollback":
+            old, new = reg.rollback()
+            print(f"Back to {new['id']} (was {old['id']}).")
+    except ValueError as e:
+        sys.exit(str(e))
+
+
+def shadow(reg, here, other, files, a):
+    nets = [(m["id"], load_model(reg.file(m))) for m in (here, other)]
+    for path in files:
+        x = read_wav(path)
+        print(f"\n{os.path.basename(path)}, {len(x) / AUDIO_FS:.0f} seconds. There is no known text, so a difference is only a difference.")
+        for name, net in nets:
+            d, overs = MultiDecoder(net, None, a.low, a.high, 2.0), Overs(45)
+            for i in range(0, len(x) + 2000, 2000):
+                last = i >= len(x)
+                new = d.feed(x[i:i + 2000] if not last else np.zeros(0), final=last)
+                for f, cs, text in overs.add(new, 1e9 if last else d.done):
+                    if len(text) > 1:
+                        print(f"  {name:5} {cs[0][1]:7.1f} s {f:5.0f} Hz  {text}")
+
+
 def cmd_contest(a):
     if not is_call(a.call.upper()):
         sys.exit(f"'{a.call}' does not look like a callsign.")
@@ -2686,17 +2997,17 @@ def cmd_contest(a):
           + (f", {len(c.history)} stations in the call history" if a.history else ""))
     if book:
         book.recent[a.call.upper()] = 1
-    radio = N1MM(a.n1mm_port) if a.n1mm else None
+    radio = N1MM(a.n1mm_port, a.n1mm_group) if a.n1mm else None
     if c.serial and log:
         c.serial = len(log.rows) + 1
         print(f"Your next number: {c.serial:03d}")
     link = RigLink(a.rig) if a.rig else None
     total = len(log.rows) if log else 0
     d, overs = MultiDecoder(load_model(a.model), None, a.low, a.high, a.delay), Overs()
-    mhz, said, clear = 0.0, None, {}
+    mhz, said, clear, a.input = 0.0, None, {}, None
     view = LiveView(a, f"{a.call.upper()} contest mode" + (f", replaying {os.path.basename(a.wav)}" if a.wav else ""),
                     True) if a.window else None
-    judge = Judge(a, engine, view)
+    judge, d.strict = Judge(a, engine, view, d), a.show == "probable"
     if view and DEV.type == "cuda":
         d.STEP = 0.25
 
@@ -2708,6 +3019,8 @@ def cmd_contest(a):
         """Follow N1MM: a retune clears the old station, a typed call becomes the one we expect."""
         for e in radio.poll():
             if e[0] == "freq":
+                if a.input and a.input.archive:
+                    a.input.archive.event("frequency", a.input.end, mhz=e[1], source="N1MM")
                 print(f"--- {e[1]:.4f} MHz")
                 tell("freq", mhz=e[1])
                 tell("retune")
@@ -2771,7 +3084,8 @@ def cmd_contest(a):
                 yield w[i:i + 2000]
         source = replay()
     else:
-        source = audio_source(a, "Contest mode, listening to")
+        a.input = open_input(a)
+        source = audio_source(a, a.input, "Contest mode, listening to")
     try:
         for x in source:
             if radio:
@@ -2789,19 +3103,29 @@ def cmd_contest(a):
                 if book:                         # confirmed on the air: it is real, listed or not
                     book.recent.update({w: 1 for w in engine.earlier})
                     for word in text.split():
-                        if is_call(word):
+                        if is_call(word) and word == word.upper():      # lowercase letters are doubtful
                             clear[word] = clear.get(word, 0) + 1
                             if clear[word] >= 2:
                                 book.recent[word] = 1
-                toks = refine(cs, track, book, a.numbers)
+                try:
+                    toks = refine(cs, track, book, a.numbers)
+                except Exception:
+                    trouble(f"second look at {text!r}")
+                    toks = [Word(w.upper(), .5) for w in text.split()]
                 again = ", ".join(f"{w.text} maybe {w.reading}" for w in toks if w.reading)
                 print(f"{time.strftime('%H:%M:%S')} {f:5.0f} Hz  {text}" + (f"      ({again})" if again else ""), flush=True)
                 tell("line", time=time.strftime("%H:%M:%S"), hz=round(f), text=text, heard=again)
                 mhz = link.mhz() if link else radio.freq if radio else 0.0
                 if link and mhz:
                     tell("freq", mhz=mhz)
-                report(c.over(toks, d.done, band_of(mhz) or a.band, f), mhz)
-            judge.show(mhz)
+                try:
+                    report(c.over(toks, d.done, band_of(mhz) or a.band, f), mhz)
+                except Exception:
+                    trouble(f"contest logic on {[tuple(w) for w in toks]}")
+            try:
+                judge.show(mhz)
+            except Exception:
+                trouble("showing callsigns")
             report(c.settle(d.done), mhz)
             now_do = c.coach(d.done)
             if now_do != said:
@@ -2810,8 +3134,11 @@ def cmd_contest(a):
                 tell("do", head=now_do[0], detail=now_do[1], level=now_do[2])
     except KeyboardInterrupt:
         pass
+    finally:
+        judge.close()
+        if a.input:
+            closing_report(a.input)
     report(c.settle(d.done, True), mhz)
-    judge.close()
     if view:
         view.close()
     if log:
@@ -2860,17 +3187,20 @@ def cmd_eartest(a):
 
 
 def cmd_listen(a):
-    sd = get_sounddevice()
     single = a.single or a.tone
-    d, q = make_decoder(a) if single else MultiDecoder(load_model(a.model), None, a.low, a.high, a.delay), queue.Queue()
+    d, _ = make_decoder(a) if single else MultiDecoder(load_model(a.model), None, a.low, a.high, a.delay), None
     overs, spaced = Overs(45), WordSplitter()
     a.engine = engine = None if single else make_engine(a, a.calls or [p for p in [find_call_list()] if p])
     learner = None
-    a.collect = a.collect or a.master
+    if a.learn:
+        print("--learn no longer trains while you listen: that taught the network its own mistakes. The clips are still\n"
+              "saved, marked as unverified. For training use --master, which works from signals whose text is known.")
+    a.collect = a.collect or a.master or a.learn
     trainer = None
-    if a.learn or a.collect:
-        learner = Learner(d.model, a.model, a.folder, lambda m: print(f"\n{m}", flush=True), train=not a.collect)
+    if a.collect:
+        learner = Learner(d.model, a.model, a.folder, lambda m: print(f"\n{m}", flush=True), train=False)
         learner.decoder, d.learner = d, learner
+        learner.model_id = Registry(a.model).adopt()["id"]
         learner.tell("0")
         threading.Thread(target=learner.run, daemon=True).start()
     if a.master:
@@ -2887,22 +3217,21 @@ def cmd_listen(a):
     if a.rig and not a.scan:
         sys.exit("--rig also needs --scan, for example --scan auto")
     rig, now, skip = None, 0.0, 0
-    dev = int(a.device) if a.device and a.device.isdigit() else a.device
-    fs = int(sd.query_devices(dev, "input")["default_samplerate"])
-    g = math.gcd(fs, AUDIO_FS)
+    a.input = inp = open_input(a)
     log = open(a.log, "a", encoding="utf-8") if a.log else None
     if log:
         log.write(time.strftime("\n--- %Y-%m-%d %H:%M:%S ---\n"))
-    name = sd.query_devices(dev, "input").get("name", "default input")
+    name = inp.name
     print(f"Listening to {name} on {DEV}, about {a.delay + .5:.1f} seconds behind. Ctrl+C stops.\n")
-    quiet = 0
+    quiet = 0.0
     if a.rig:
         rig = Scanner(RigLink(a.rig), a.scan, a.scan_step, a.dwell, a.stay, a.filter)
         print(f"Sweeping up and down {len(rig.stops)} stops: {a.scan}")
     view = LiveView(a, f"Listening to {name}", single=bool(single)) if a.window else None
     if view and DEV.type == "cuda":
         d.STEP = 0.25
-    judge = None if single else Judge(a, engine, view)
+    judge, d.strict = None if single else Judge(a, engine, view, d), a.show == "probable"
+    radio = N1MM(a.n1mm_port, a.n1mm_group) if a.n1mm else None
     if view and rig:
         view.send("freq", mhz=rig.freq / 1e6)
     tape, taped = None, 0.0
@@ -2912,28 +3241,34 @@ def cmd_listen(a):
             sys.exit(f"{a.record} already exists. Choose another name.")
         tape = wave.open(a.record, "wb")
         tape.setparams((1, 2, AUDIO_FS, 0, "NONE", ""))
-        print(f"Recording the first {a.record_minutes:g} minutes to {a.record}")
+        print(f"Also saving the first {a.record_minutes:g} minutes to {a.record}, at the decoder's 8000 samples a second")
     if not single:
         print("Reading every CW signal in the receive filter. Each line is one station.\n")
     shown, col = None, 0
     try:
-        mono = LoudestChannel()
-        with sd.InputStream(device=dev, samplerate=fs, blocksize=fs // 4,
-                            channels=input_channels(sd.query_devices(dev, "input")),
-                            callback=lambda x, n, t, s: q.put(mono(x))):
-            while True:
-                try:
-                    x = q.get(timeout=0.5)
-                except queue.Empty:
-                    continue
-                quiet = quiet + 1 if np.abs(x).max() < 1e-4 else 0
-                if quiet == 40:
+        with inp:
+            for x in inp.blocks():
+                was, quiet = quiet, quiet + len(x) / AUDIO_FS if np.abs(x).max() < 1e-4 else 0.0
+                if was < 10 <= quiet:
                     print("\n" + NO_SOUND)
-                now += len(x) / fs
+                now += len(x) / AUDIO_FS
+                for e in radio.poll() if radio else ():
+                    if e[0] == "freq":           # the radio was tuned: what was heard belongs to the old frequency
+                        print(f"--- {e[1]:.4f} MHz")
+                        d.reset()
+                        overs.open = {}
+                        if engine:
+                            engine.retune()
+                        if learner:
+                            learner.mhz = e[1]
+                        if view:
+                            view.send("freq", mhz=e[1])
+                            view.send("retune", False)
+                        if inp.archive:
+                            inp.archive.event("frequency", inp.end, mhz=e[1], source="N1MM")
                 if skip:                         # let the radio settle after tuning
                     skip -= 1
                     continue
-                x = sps.resample_poly(x, AUDIO_FS // g, fs // g)
                 if tape:
                     tape.writeframes((np.clip(x, -1, 1) * 32767).astype("<i2").tobytes())
                     taped += len(x) / AUDIO_FS
@@ -2951,15 +3286,16 @@ def cmd_listen(a):
                     if engine:
                         engine.retune()
                     shown, skip = None, 2
+                    if inp.archive:
+                        inp.archive.event("frequency", inp.end, mhz=rig.freq / 1e6, source="scan")
                     if view:
                         view.send("freq", mhz=rig.freq / 1e6)
                         view.send("retune", False)
-                    while not q.empty():         # drop audio from the old frequency
-                        now += len(q.get()) / fs
+                    inp.drop()                   # audio from the old frequency
                     continue
                 if not single:
                     for f, cs, text in overs.add(new, d.done):
-                        mhz, dots = rig.freq / 1e6 if rig else 0.0, len(text) < 2 or not has_dashes(cs)
+                        mhz, dots = rig.freq / 1e6 if rig else radio.freq if radio else 0.0, len(text) < 2 or not has_dashes(cs)
                         judge.heard(cs, f, mhz, "not shown: dots only" if dots else "")
                         if dots:
                             continue             # nothing but dots: pulses or crackle
@@ -2967,7 +3303,10 @@ def cmd_listen(a):
                         sure, words = iter([p for ch, _, p in cs if ch != " "]), []
                         for w in text.split():   # the splitter only adds spaces, so letters still line up
                             words.append(Word(w.upper(), min(next(sure) for _ in w)))
-                        engine.feed(words, d.done, f)
+                        try:
+                            engine.feed(words, d.done, f)
+                        except Exception:
+                            trouble(f"callsign rules on {[tuple(w) for w in words]}")
                         stamp = time.strftime("%H:%M:%S")
                         line = f"{stamp}  " + (f"{rig.freq / 1e6:.4f} MHz  " if rig else "") + f"{f:4.0f} Hz  {text}"
                         print(line, flush=True)
@@ -2976,7 +3315,10 @@ def cmd_listen(a):
                                       heard=f"decoded without spaces as {decoded}" if decoded != text else "")
                         if log:
                             log.write(line + "\n"); log.flush()
-                    judge.show(rig.freq / 1e6 if rig else 0.0)
+                    try:
+                        judge.show(rig.freq / 1e6 if rig else radio.freq if radio else 0.0)
+                    except Exception:
+                        trouble("showing callsigns")
                     continue
                 if not new:
                     continue
@@ -2999,6 +3341,7 @@ def cmd_listen(a):
     finally:
         if judge:
             judge.close()
+        closing_report(inp)
         if learner:
             learner.stop.set()
             learner.tell("stop")
@@ -3086,9 +3429,8 @@ def cmd_learn(a):
     print(f"Errors on your clip: {e0:.0%} -> {e1:.0%}   now reads: {own}")
     if s1 > s0 * 1.15:
         sys.exit("General performance got worse, so the change was NOT saved.")
-    backup(a.model)
-    save_model(model, a.model)
-    print(f"Saved. The original model is kept as {a.model}.bak")
+    got = candidate(model, a.model, "learn command", dict(steps=a.steps, clip=os.path.basename(a.wav)), dict(kinds=dict(operator=1)))
+    print(f"Saved as {got['id']}. The network in use was not changed. To test it:  python morse_ai.py models test {got['id']}")
 
 
 def main():
@@ -3109,6 +3451,7 @@ def main():
     def window(s):
         s.add_argument("--window", action="store_true", help="live waterfall and letters in your browser")
         s.add_argument("--window-port", type=int, default=8073)
+        s.add_argument("--share-window", action="store_true", help="let other computers on your home network open the window too")
 
     def judging(s):
         s.add_argument("--sensitivity", choices=list(SENSITIVITY), help="how readily callsigns are accepted (default balanced)")
@@ -3121,6 +3464,11 @@ def main():
 
     def keeping(s):
         judging(s)
+        s.add_argument("--archive", default=os.path.join(HERE, "archive"), help="folder for recordings of the original audio")
+        s.add_argument("--archive-gb", type=float, default=40, help="most space the recordings may take")
+        s.add_argument("--no-archive", action="store_true", help="do not record the original audio")
+        s.add_argument("--show", choices=["probable", "uncertain"], default="uncertain",
+                       help="weakest copy to display: uncertain (default) or probable")
         s.add_argument("--explain", action="store_true", help="print the evidence behind each verdict")
         s.add_argument("--raw", help="also save every decoded character, exactly as decoded, to this file")
         s.add_argument("--spots", help="also save confirmed stations to this file")
@@ -3131,6 +3479,15 @@ def main():
     add("gpu", cmd_gpu)
     add("bands", cmd_bands)
     add("contests", cmd_contests)
+    s = add("n1mm", cmd_n1mm)
+    s.add_argument("--n1mm-port", type=int, default=12060)
+    s.add_argument("--n1mm-group", default=N1MM.GROUP, help="multicast address N1MM sends to")
+    s.add_argument("--seconds", type=float, default=30)
+    s = add("models", cmd_models, True)
+    s.add_argument("action", nargs="?", default="list", choices=["list", "test", "shadow", "use", "rollback"])
+    s.add_argument("names", nargs="*", help="model, such as m2; for shadow also the recordings")
+    s.add_argument("--quick", action="store_true", help="a short test, not enough to approve a model")
+    s.add_argument("--force", action="store_true", help="use a model that has not passed the test")
     s = add("contest", cmd_contest, True)
     s.set_defaults(delay=1.0)
     s.add_argument("--call", required=True, help="your callsign")
@@ -3144,12 +3501,15 @@ def main():
     s.add_argument("--numbers", action="store_true", help="exchanges in this contest are always numbers")
     s.add_argument("--n1mm", action="store_true", help="follow N1MM Logger+, which does the sending and logging")
     s.add_argument("--n1mm-port", type=int, default=12060)
+    s.add_argument("--n1mm-group", default=N1MM.GROUP, help="multicast address N1MM sends to")
+    s.add_argument("--filter", type=int, default=500, help="the radio's receive filter in Hz, noted in the recordings")
     s.add_argument("--log", default="contest_log", help="log name, without extension")
     s.add_argument("--wav", help="practise on a recording instead of live audio")
     window(s)
     s = add("study", cmd_study, True)
     s.add_argument("wav", nargs="+")
     s.add_argument("--rounds", type=int, default=3)
+    s.add_argument("--experimental", action="store_true", help="train on unverified copy, for testing only")
     s.add_argument("--folder", default=os.path.join(HERE, "heard"))
     s = add("classify", cmd_classify)
     s.add_argument("text", nargs="+", help='decoded text to judge, one burst in each pair of quotes')
@@ -3161,8 +3521,11 @@ def main():
     s.add_argument("--device", help="input number or name from the devices command")
     s.add_argument("--record", help="also save the audio to this .wav file")
     s.add_argument("--record-minutes", type=float, default=10)
+    s.add_argument("--n1mm", action="store_true", help="take the radio's frequency from N1MM Logger+")
+    s.add_argument("--n1mm-port", type=int, default=12060)
+    s.add_argument("--n1mm-group", default=N1MM.GROUP, help="multicast address N1MM sends to")
     s.add_argument("--single", action="store_true", help="follow one station instead of reading them all")
-    s.add_argument("--learn", action="store_true", help="keep learning from what it hears")
+    s.add_argument("--learn", action="store_true", help="same as --collect; it no longer trains on its own copy")
     s.add_argument("--master", action="store_true",
                    help="also train at full power, only while CW is being received")
     s.add_argument("--hours", type=float, default=10, help="training time for --master; pauses do not count")
@@ -3203,6 +3566,7 @@ def main():
     s.add_argument("--improve", action="store_true", help="keep training the current network, not a new bigger one")
     s.add_argument("--follow", action="store_true",
                    help="train only while 'listen --collect' is receiving CW; pause after a minute without it")
+    s.add_argument("--pseudo", action="store_true", help="experiment: also train on the program's own unverified copy")
     s.add_argument("--fresh", action="store_true", help="ignore earlier master progress")
     s.add_argument("--batch", type=int)
     s.add_argument("--workers", type=int)
@@ -3219,6 +3583,8 @@ def main():
     s.add_argument("--hidden", type=int, default=144, help="network size for a fresh model; try 256 on a GPU")
     s.add_argument("--seed", type=int)
     a = p.parse_args()
+    if getattr(a, "share_window", False):
+        a.window = True
     if a.fn not in (train, cmd_master, cmd_learn, cmd_study):
         torch.set_num_threads(max(1, min(4, (os.cpu_count() or 2) // 2)))    # leave room for the logger
     a.fn(a)

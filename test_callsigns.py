@@ -198,6 +198,12 @@ class Words(Base):
         self.assertEqual(raws, list(dict.fromkeys(text.split())))
         self.assertEqual("".join(s.text for s in seen if "." not in s.raw), "".join(w for w in text.split() if "." not in w))
 
+    def test_scrap_before_a_report_is_not_a_call(self):
+        c = Classifier(); c.feed([("W5NN", .5), ("19", .9)])
+        self.assertIsNone(c.result("W5NN"))
+        c = Classifier(); c.feed([("CQ", .95), ("W5NN", .95), ("W5NN", .95)])
+        self.call(c, "W5NN", "confirmed")        # a real call that ends the same way
+
     def test_rolling_buffer(self):
         c = hear(*["CQ DE K9SAT"] + ["TNX FER CALL OM UR RST 579 579 NAME BOB"] * 12)
         self.assertLessEqual(sum(len(s.text) + 1 for s in c.tracks[0]["seen"]), 256)
@@ -303,6 +309,11 @@ class SettingsAndEvidence(Base):
     def test_poor_copy_counts_less(self):
         self.assertLess(hear("CQ K9SAT", conf=.3).result("K9SAT").p, hear("CQ K9SAT").result("K9SAT").p)
 
+    def test_doubtful_letters_never_confirm(self):
+        c = hear(*["CQ CQ DE K9SAT K9SAT"] * 4, conf=.45)
+        self.assertNotEqual(c.result("K9SAT").level, "confirmed")
+        self.assertEqual(c.spots(), [])
+
     def test_evidence_is_shown_and_adds_up(self):
         r = hear("CQ DE PA75HV").result("PA75HV")
         self.assertIn("sent right after DE", explain(r))
@@ -348,9 +359,64 @@ class InTheDecoder(unittest.TestCase):
         ev, _ = self.follow("euvhf", "CQ TEST DL75AA DL75AA", "K9SAT 599 014 JO20XX")
         self.assertEqual([e[1:3] for e in ev if e[0] == "exchange"], [("DL75AA", "014 JO20XX")])
 
+    def test_garbage_never_stops_it(self):
+        import random
+        rnd = random.Random(1)
+        parts = "5NN 599 CQ DE TEST TU K9SAT W1AW/9 PA75HV DM42 / ? = . , 9 IN 5N9 K R 73 EE STEVE AZ 3TN6 QRZ? N1N".split()
+        for key in list(morse_ai.CONTESTS) + ["auto"] * 40:
+            c, s = morse_ai.ContestX("K9SAT", key, known={"K9SAT", "KO4VW"}, to_me=rnd.random() < .5), morse_ai.WordSplitter()
+            for i in range(60):
+                words = ["".join(rnd.choice(parts) if rnd.random() < .5 else rnd.choice(morse_ai.CHARS[1:]) for _ in range(rnd.randint(1, 5)))
+                         for _ in range(rnd.randint(1, 7))]
+                s(" ".join(words))
+                toks = [morse_ai.Word(w, rnd.random(), *((rnd.choice(["KO4VW", "19", "5NN"]), rnd.random()) if rnd.random() < .1 else ()))
+                        for w in words]
+                c.settle(i * 3.0)
+                c.over(toks, i * 3.0, "20m", rnd.choice([500, 600, 700]))
+                c.coach(i * 3.0)
+                for r in c.engine.changes():
+                    explain(r), headline(r), json.dumps(r.as_dict())
+
     def test_prompt_follows_the_verdict(self):
         _, c = self.follow("auto", "CQ TEST G3ABC G3ABC TEST")
         self.assertEqual(c.coach(1.0)[0], "SEND YOUR CALL")
+
+    def test_windows_of_weak_copy_are_kept_and_noise_is_not(self):
+        weak = [(ch, i * .4, .35) for i, ch in enumerate("K9SAT")]
+        self.assertTrue(morse_ai.readable(weak))
+        self.assertFalse(morse_ai.readable(weak, strict=True))      # the rule that hid weak signals
+        self.assertFalse(morse_ai.readable([("T", 1, .6)]))         # one letter is no evidence
+
+    def test_practice_text_leaves_out_cut_letters(self):
+        chars = [("E", .1, .95), (" ", .9, 1)] + [(ch, 1.5 + i * .5, .95) for i, ch in enumerate("K9SAT")] + [(" ", 4.6, 1)] \
+            + [(ch, 5.2 + i * .5, .95) for i, ch in enumerate("W1AW")] + [(" ", 8, 1), ("T", 11.9, .95)]
+        text, a, b = morse_ai.whole_words(chars, 12.0)
+        self.assertEqual((text, a, b), ("K9SAT W1AW", .9, 8))
+
+    def test_own_copy_is_not_training_material(self):
+        import tempfile, numpy as np
+        with tempfile.TemporaryDirectory() as d:
+            x = np.ones(3000, np.complex64)
+            for i, more in enumerate((dict(), dict(kind="pseudo"), dict(kind="rejected"), dict(kind="operator", group="a"),
+                                      dict(kind="verified", group="a"), dict(kind="operator", group="a"))):
+                np.savez(os.path.join(d, f"{10 ** 17 + i}.npz"), x=x, text="K9SAT W1AW", **more)
+            lr = morse_ai.Learner(None, "", d)
+            self.assertEqual(lr.kinds["unverified"], 1)
+            self.assertEqual(sorted((len(lr.clips), len(lr.tests))), [0, 3])     # one station's clips stay together
+            self.assertEqual(len(morse_ai.Learner(None, "", d, pseudo=True).clips) + len(lr.tests), 5)
+
+    def test_call_list_survives_doubtful_letters(self):
+        import torch
+        book = morse_ai.CallBook({"K9SAT"})
+        book.recent["K9SAr"] = 1                 # lowercase stopped version 14 in the middle of a contest
+        lp = torch.zeros(60, len(morse_ai.CHARS) + 1).log_softmax(-1)
+        self.assertIn(book.read(lp, "K9SAR")[0], ("K9SAT", "K9SAR"))
+
+    def test_misread_test_is_not_the_station(self):
+        ev, c = self.follow("auto", "CQ T5T K9SAT K9SAT TEST")
+        self.assertTrue(c.running)
+        ev, c = self.follow("auto", "CQ T5T G3ABC G3ABC TEST")
+        self.assertEqual([e[1] for e in ev if e[0] == "call"], ["G3ABC"])
 
     def test_word_splitter(self):
         s = morse_ai.WordSplitter()
