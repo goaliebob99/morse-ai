@@ -18,7 +18,7 @@ WEIGHTS = dict(
     after_de=3.0, after_cq=2.6, before_de=2.5, before_report=1.2, before_ender=0.8, after_tu=0.6,
     call_after_grid_word=-4.0, call_after_qth=-2.5, named_grid=2.0, named_call=2.5, call_after_report=-1.0, call_in_grid_slot=-1.2, after_rig=-3.5, after_name=-1.0,
     repeat=1.3, repeat_most=3.0, earlier=1.0,
-    watch=3.0, listed=2.0, pattern_common=1.2, pattern_seen=0.6, miscopy=-2.5, fragment=-2.0, joined=-0.8, reread=0.3,
+    watch=3.0, listed=2.0, pattern_common=1.2, pattern_seen=0.6, miscopy=-2.5, fragment=-2.0, joined=-0.8, reread=0.3, combined=1.0,
     grid4=0.2, grid6=-0.8, grid8=0.8, grid_cut=-0.8, grid_after_word=4.0, grid_after_qth=2.0, grid_after_report=1.8,
     grid_after_call=1.3, grid_expected=2.0, grid_repeat=0.6, grid_after_de=-4.0, grid_after_cq=-3.0, grid_before_report=-1.5,
     number=-1.8, number_after_report=3.0, number_expected=1.5, number_after_cq=-4.0,
@@ -288,8 +288,9 @@ class Databases:
 
 
 # ---------------------------------------------------------------------- the judge
-Word = collections.namedtuple("Word", "text conf reading rconf", defaults=(None, 0.0))
-# text: exactly what was decoded. reading: a different reading suggested by a second look at the signal.
+Word = collections.namedtuple("Word", "text conf reading rconf copies", defaults=(None, 0.0, 0))
+# text: exactly what was decoded. reading: a different reading suggested by a second look at the signal, or, with
+# copies set, by adding up that many repeats of it.
 
 RANK = dict(candidate=0, probable=1, confirmed=2)
 
@@ -302,7 +303,7 @@ class Seen:
     """One decoded word and everything held for and against each reading of it."""
     def __init__(self, text, conf, raw, t, burst):
         self.text, self.conf, self.raw, self.t, self.burst = text, conf, raw, t, burst
-        self.reading, self.rconf, self.joined = None, 0.0, False
+        self.reading, self.rconf, self.joined, self.copies = None, 0.0, False, 0
         self.shape, self.grid, self.num = parse_call(text), parse_grid(text), cut_number(text)
         self.ctx, self.for_call, self.for_grid, self.for_number = set(), [], [], []
         self.call_p = self.grid_p = self.number_p = 0.0
@@ -315,10 +316,10 @@ class Result:
         self.kind, self.text = kind, text        # kind: call or grid
         self.level, self.p, self.other_p, self.count, self.role = "candidate", 0.0, 0.0, 0, ""
         self.evidence, self.against, self.raw, self.t, self.pitch = [], [], text, 0.0, 0.0
-        self.ambiguous, self.part_of, self.need, self.partial, self.was, self.shown, self.quiet = False, None, 0, False, None, True, False
+        self.ambiguous, self.part_of, self.need, self.partial, self.was, self.shown, self.quiet, self.copies = False, None, 0, False, None, True, False, 0
 
     def as_dict(self):
-        d = {k: getattr(self, k) for k in "kind text level count role raw ambiguous part_of need partial was shown".split()}
+        d = {k: getattr(self, k) for k in "kind text level count role raw ambiguous part_of need partial was shown copies".split()}
         return dict(d, p=round(self.p, 3), other=round(self.other_p, 3), hz=round(self.pitch), t=round(self.t, 1),
                     evidence=[[round(v, 1), w] for v, w in self.evidence], rival=[[round(v, 1), w] for v, w in self.against])
 
@@ -359,7 +360,7 @@ class Classifier:
                 s = Seen(p, w.conf, w.text, t, self.burst)
                 s.joined = joined
                 if w.reading:
-                    s.reading, s.rconf = w.reading.upper(), w.rconf
+                    s.reading, s.rconf, s.copies = w.reading.upper(), w.rconf, w.copies
                 new.append(s)
         tr["seen"] += new
         for k in self.tracks:
@@ -598,7 +599,8 @@ class Classifier:
                 v = Seen(s.reading, s.rconf, s.raw, s.t, s.burst)
                 v.direct, v.role, v.ctx, v.reading = s.direct, s.role, ctx, s.text
                 v.for_call = self.call_points(v, r, ctx)
-                self.add(v.for_call, "reread")
+                v.copies = s.copies
+                self.add(v.for_call, "combined" if s.copies else "reread", f"put together from {s.copies} copies of this signal" if s.copies else None)
                 self.copy_quality(v.for_call, s.rconf)
                 extra.append(v)
         # a call broken by a false space, K9 SAT: offered beside the two pieces, never instead of them
@@ -690,7 +692,7 @@ class Classifier:
                 n.p, n.other_p = p, s.grid_p if kind == "call" else s.call_p
                 n.evidence, n.against = e, s.for_grid if kind == "call" else s.for_call
                 n.role, n.raw, n.t, n.pitch, n.ambiguous, n.part_of = s.role or (r.role if r else ""), s.raw, s.t, tr["pitch"], s.ambiguous, s.part_of if kind == "call" else None
-                n.partial = kind == "call" and not s.shape.full
+                n.partial, n.copies = kind == "call" and not s.shape.full, s.copies if kind == "call" else 0
                 n.direct, n.shape, n.conf, n.twin = s.direct, s.shape, s.conf, s.twin
                 now[kind, text] = n
         S = self.set
@@ -766,4 +768,5 @@ def headline(r):
     tail = f", fragment or miscopy of {r.part_of}" if r.part_of else ", could be a call or a grid" if r.ambiguous else ""
     if r.level == "withdrawn":
         return f"[WITHDRAWN {kind}] {r.text}: later copy fits another reading better"
+    tail += f", put together from {r.copies} copies" if r.copies and not r.count else ""
     return f"[{NAMES[r.level]} {kind}] {r.text}  {r.p:.0%}" + (f", {r.role}" if r.role and r.kind == "call" else "") + tail

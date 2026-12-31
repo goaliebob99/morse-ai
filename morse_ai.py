@@ -42,13 +42,14 @@ try:
 except ImportError:
     sys.exit("callsigns.py is missing. Copy it into the same folder as morse_ai.py.")
 try:
+    import combine
     from recorder import Archive, AudioInput, measure_snr, read_audio
     from registry import Registry
 except ImportError as e:
     sys.exit(f"{e.name}.py is missing. Copy it into the same folder as morse_ai.py.")
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-VERSION = "15"
+VERSION = "16"
 DEFAULT_MODEL = os.path.join(HERE, "morse_model.pt")
 
 MORSE = {
@@ -1546,9 +1547,23 @@ class MultiDecoder(Decoder):
         super().__init__(*args, **kw)
         self.tracks, self.band, self.unread = [], PassBand(), []
 
+    BACK = 2.5               # seconds to go back when a new signal appears
+    KEEP = 240.0             # seconds of letter probabilities kept for each signal, for combining repeats
+
     def reset(self):
         super().reset()
         self.tracks = []
+
+    def _remember(self, k, lp, a, start, until):
+        """Keep the network's letter probabilities, not only its best guesses."""
+        first = round((k["post"][-1][0] + k["post"][-1][1].shape[0] * FRAME_S if k["post"] else start) / FRAME_S)
+        first = max(first, round(start / FRAME_S))
+        i, j = first - round(a / FRAME_S), round(until / FRAME_S) - round(a / FRAME_S)
+        if j > max(i, 0):
+            i = max(i, 0)
+            k["post"].append((round(a / FRAME_S) * FRAME_S + i * FRAME_S, lp[i:j].half()))
+        while k["post"] and k["post"][0][0] < until - self.KEEP:
+            k["post"].pop(0)
 
     def _window(self, end, until):
         a = max(self.t0, end - self.WINDOW)
@@ -1584,11 +1599,14 @@ class MultiDecoder(Decoder):
             kept.append(i)
             k = next((k for k in self.tracks if k["f"] == tones[i]), None)
             if k is None:
-                k = dict(f=tones[i], last=" ", last_t=-1.0, seen=end, n=0)
+                k = dict(f=tones[i], last=" ", last_t=-1.0, seen=end, n=0, post=[])
                 self.tracks.append(k)
+            # It takes a letter or two to be sure of a new signal: then go back for its first letters.
+            back = self.BACK if not k["n"] else .15
+            self._remember(k, lp[i], a, since - (back if back > .15 else 0), until)
             for c, t, p in res[i]:
                 t += a
-                if t >= until or t <= k["last_t"] or (t < since - .15 and c != " "):
+                if t >= until or t <= k["last_t"] or (t < since - back and c != " "):
                     continue
                 if c == k["last"] and (c == " " or t - k["last_t"] < .12):
                     continue
@@ -2541,7 +2559,7 @@ function verdict(m){const key=m.what+m.text,old=items.get(key);if(m.level=='with
  let t=pc+(m.what=='grid'?(m.level=='candidate'?', unconfirmed':''):(m.role?', '+m.role:'')+', heard '+m.count+(m.count==1?' time':' times'));
  if(m.partial)t+=', incomplete';if(m.part_of)t+=', maybe '+m.part_of;if(m.ambiguous)t+=', call or grid';span(s,t);d.append(s);
  table(d,'As a '+(m.what=='grid'?'grid locator ':'callsign ')+pc,m.evidence);if(m.rival.length)table(d,'As a '+(m.what=='grid'?'callsign ':'grid locator ')+Math.round(m.other*100)+'%',m.rival);
- if(m.raw!=m.text)table(d,'Decoded as '+m.raw,[]);
+ if(m.copies)table(d,'Put together from '+m.copies+' copies',[]);if(m.raw!=m.text)table(d,'Decoded as '+m.raw,[]);
  if(!old||old.parentNode!=box)box.prepend(d);items.set(key,d);while(box.children.length>40){const z=box.lastChild;for(const [k,v] of items)if(v==z)items.delete(k);z.remove()}tally()}
 $('sel').onchange=e=>fetch('/sensitivity',{method:'POST',headers:{'Content-Type':'text/plain'},body:e.target.value}).catch(()=>{});
 const on={
@@ -2839,6 +2857,30 @@ def trouble(what):
 trouble.count = 0
 
 
+class Repeats:
+    """Runs the combiner on each finished burst and puts what it finds beside the decoded words."""
+    def __init__(self, on=True):
+        self.on, self.all, self.found = on, combine.Repeats(C2I, FRAME_S), []
+
+    def reset(self):
+        self.all.reset()
+
+    def __call__(self, words, cs, hz, track):
+        self.found = []
+        if not (self.on and track and track.get("post")):
+            return words
+        try:
+            self.found = [q for q in self.all.add(hz, cs, track["post"]) if q[2] != q[3] and q[4] >= .6]
+            return combine.attach(words, self.found, lambda t, c, best, p, n: Word(t, c, best, p, n))
+        except Exception:
+            trouble("combining repeats")
+            return words
+
+
+def say_readings(words):
+    return ", ".join(f"{w.text} is {w.reading} from {w.copies} copies" if w.copies else f"{w.text} maybe {w.reading}" for w in words if w.reading)
+
+
 class Judge:
     """Shows the callsign verdicts, and keeps the untouched text and the spots on file."""
     def __init__(self, a, engine, view=None, d=None):
@@ -2847,7 +2889,7 @@ class Judge:
         self.spot = open(a.spots, "a", encoding="utf-8") if a.spots else None
         self.spotted = {}
 
-    def heard(self, cs, hz, mhz=0.0, note=""):
+    def heard(self, cs, hz, mhz=0.0, note="", found=()):
         """Every burst exactly as decoded, including those left off the screen."""
         if self.raw:
             self.raw.write(json.dumps(dict(time=time.strftime("%Y-%m-%d %H:%M:%S"), hz=round(hz), mhz=round(mhz, 5),
@@ -2855,11 +2897,11 @@ class Judge:
                                            **({"note": note} if note else {}))) + "\n")
             self.raw.flush()
         try:
-            self.keep(cs, hz, note)
+            self.keep(cs, hz, note, found)
         except Exception:
             trouble("notes for the recording")
 
-    def keep(self, cs, hz, note):
+    def keep(self, cs, hz, note, found=()):
         inp = getattr(self.a, "input", None)
         if inp and inp.archive:
             shift = inp.end - self.d.now()       # from the decoder's clock to the recording's
@@ -2867,6 +2909,7 @@ class Judge:
             real = [p for c, _, p in cs if c != " "]
             inp.archive.signal(cs[0][1] + shift, cs[-1][1] + shift, hz=round(hz), text="".join(c for c, _, _ in cs).strip(),
                                sure=[round(float(p), 2) for _, _, p in cs], doubtful=bool(real) and min(real) < .7, **info,
+                               **({"combined": [dict(decoded=q[2], combined=q[3], sure=round(q[4], 2), copies=q[5]) for q in found]} if found else {}),
                                **({"note": note} if note else {}))
 
     def missed(self):
@@ -3004,7 +3047,7 @@ def cmd_contest(a):
     link = RigLink(a.rig) if a.rig else None
     total = len(log.rows) if log else 0
     d, overs = MultiDecoder(load_model(a.model), None, a.low, a.high, a.delay), Overs()
-    mhz, said, clear, a.input = 0.0, None, {}, None
+    mhz, said, clear, a.input, repeats = 0.0, None, {}, None, Repeats(not a.no_combine)
     view = LiveView(a, f"{a.call.upper()} contest mode" + (f", replaying {os.path.basename(a.wav)}" if a.wav else ""),
                     True) if a.window else None
     judge, d.strict = Judge(a, engine, view, d), a.show == "probable"
@@ -3029,6 +3072,7 @@ def cmd_contest(a):
                 d.tracks, overs.open = [], {}
                 c.reset(None)
                 engine.retune()
+                repeats.reset()
             elif e[0] == "lookup" and is_call(e[1]):
                 engine.enter(e[1])
                 if book:
@@ -3096,10 +3140,11 @@ def cmd_contest(a):
                 view.block(x, d, new)
             heard = overs.add(new, d.done)
             for f, cs, text in heard:
-                judge.heard(cs, f, mhz)
+                track = next((k for k in d.tracks if k["f"] == f), None)
+                repeats([], cs, f, track)
+                judge.heard(cs, f, mhz, found=repeats.found)
                 if len(text) < 2 and not c.pending:
                     continue
-                track = next((k for k in d.tracks if k["f"] == f), None)
                 if book:                         # confirmed on the air: it is real, listed or not
                     book.recent.update({w: 1 for w in engine.earlier})
                     for word in text.split():
@@ -3112,7 +3157,9 @@ def cmd_contest(a):
                 except Exception:
                     trouble(f"second look at {text!r}")
                     toks = [Word(w.upper(), .5) for w in text.split()]
-                again = ", ".join(f"{w.text} maybe {w.reading}" for w in toks if w.reading)
+                if repeats.found:
+                    toks = combine.attach(toks, repeats.found, lambda t, c, best, p, n: Word(t, c, best, p, n))
+                again = say_readings(toks)
                 print(f"{time.strftime('%H:%M:%S')} {f:5.0f} Hz  {text}" + (f"      ({again})" if again else ""), flush=True)
                 tell("line", time=time.strftime("%H:%M:%S"), hz=round(f), text=text, heard=again)
                 mhz = link.mhz() if link else radio.freq if radio else 0.0
@@ -3231,7 +3278,7 @@ def cmd_listen(a):
     if view and DEV.type == "cuda":
         d.STEP = 0.25
     judge, d.strict = None if single else Judge(a, engine, view, d), a.show == "probable"
-    radio = N1MM(a.n1mm_port, a.n1mm_group) if a.n1mm else None
+    radio, repeats = N1MM(a.n1mm_port, a.n1mm_group) if a.n1mm else None, Repeats(not a.no_combine)
     if view and rig:
         view.send("freq", mhz=rig.freq / 1e6)
     tape, taped = None, 0.0
@@ -3257,6 +3304,7 @@ def cmd_listen(a):
                         print(f"--- {e[1]:.4f} MHz")
                         d.reset()
                         overs.open = {}
+                        repeats.reset()
                         if engine:
                             engine.retune()
                         if learner:
@@ -3283,6 +3331,7 @@ def cmd_listen(a):
                     rig.next(now)
                     d.reset()
                     overs.open = {}
+                    repeats.reset()
                     if engine:
                         engine.retune()
                     shown, skip = None, 2
@@ -3296,23 +3345,28 @@ def cmd_listen(a):
                 if not single:
                     for f, cs, text in overs.add(new, d.done):
                         mhz, dots = rig.freq / 1e6 if rig else radio.freq if radio else 0.0, len(text) < 2 or not has_dashes(cs)
-                        judge.heard(cs, f, mhz, "not shown: dots only" if dots else "")
+                        track = next((k for k in d.tracks if k["f"] == f), None)
+                        if not dots:
+                            repeats([], cs, f, track)
+                        judge.heard(cs, f, mhz, "not shown: dots only" if dots else "", repeats.found if not dots else ())
                         if dots:
                             continue             # nothing but dots: pulses or crackle
                         decoded, text = text, spaced(text)
                         sure, words = iter([p for ch, _, p in cs if ch != " "]), []
                         for w in text.split():   # the splitter only adds spaces, so letters still line up
                             words.append(Word(w.upper(), min(next(sure) for _ in w)))
+                        words = combine.attach(words, repeats.found, lambda t, c, best, p, n: Word(t, c, best, p, n))
+                        fixed = say_readings(words)
                         try:
                             engine.feed(words, d.done, f)
                         except Exception:
                             trouble(f"callsign rules on {[tuple(w) for w in words]}")
                         stamp = time.strftime("%H:%M:%S")
-                        line = f"{stamp}  " + (f"{rig.freq / 1e6:.4f} MHz  " if rig else "") + f"{f:4.0f} Hz  {text}"
+                        line = f"{stamp}  " + (f"{rig.freq / 1e6:.4f} MHz  " if rig else "") + f"{f:4.0f} Hz  {text}" + (f"      ({fixed})" if fixed else "")
                         print(line, flush=True)
                         if view:
                             view.send("line", time=stamp, hz=round(f), text=text,
-                                      heard=f"decoded without spaces as {decoded}" if decoded != text else "")
+                                      heard=fixed or (f"decoded without spaces as {decoded}" if decoded != text else ""))
                         if log:
                             log.write(line + "\n"); log.flush()
                     try:
@@ -3466,6 +3520,7 @@ def main():
         judging(s)
         s.add_argument("--archive", default=os.path.join(HERE, "archive"), help="folder for recordings of the original audio")
         s.add_argument("--archive-gb", type=float, default=40, help="most space the recordings may take")
+        s.add_argument("--no-combine", action="store_true", help="do not combine repeats of the same thing from one station")
         s.add_argument("--no-archive", action="store_true", help="do not record the original audio")
         s.add_argument("--show", choices=["probable", "uncertain"], default="uncertain",
                        help="weakest copy to display: uncertain (default) or probable")
