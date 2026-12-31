@@ -50,7 +50,7 @@ except ImportError as e:
     sys.exit(f"{e.name}.py is missing. Copy it into the same folder as morse_ai.py.")
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-VERSION = "18"
+VERSION = "0.19"
 DEFAULT_MODEL = os.path.join(HERE, "morse_model.pt")
 
 MORSE = {
@@ -1467,8 +1467,9 @@ def cmd_decode(a):
 
 
 def cmd_gpu(a):
+    print(f"Morse AI version {VERSION}")
     print("PyTorch", torch.__version__, "using",
-          torch.cuda.get_device_name(0) if DEV.type == "cuda" else "the CPU (no NVIDIA GPU available to PyTorch)")
+          torch.cuda.get_device_name(0) if DEV.type == "cuda" else "the CPU (PyTorch sees no graphics card it can use)")
     model = load_model(a.model)
     x = torch.zeros(4, 3000, dtype=torch.complex64) + torch.randn(4, 3000)
     for _ in range(12):
@@ -2947,7 +2948,7 @@ def open_input(a):
         reg = Registry(a.model).adopt()
         try:
             inp.archive = Archive(a.archive, a.archive_gb, dict(
-                inp.describe(), receiver="Yaesu FTDX10 (as configured)", receiver_filter_hz=getattr(a, "filter", 500), program=VERSION,
+                inp.describe(), receiver=getattr(a, "radio", "") or "not stated", receiver_filter_hz=getattr(a, "filter", 500), program=VERSION,
                 network=reg["id"], network_sha256=reg["sha256"][:12],
                 settings=dict(delay=a.delay, low=a.low, high=a.high, show=a.show)), say=lambda m: print(m, flush=True))
         except OSError as e:
@@ -3722,6 +3723,7 @@ def cmd_learn(a):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--version", action="version", version=f"Morse AI version {VERSION}")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     def add(name, fn, tuning=False):
@@ -3752,6 +3754,7 @@ def main():
     def keeping(s):
         judging(s)
         s.add_argument("--archive", default=os.path.join(HERE, "archive"), help="folder for recordings of the original audio")
+        s.add_argument("--radio", default="", help='your radio, noted in the recordings, such as "Icom IC-7300"')
         s.add_argument("--archive-gb", type=float, default=40, help="most space the recordings may take")
         s.add_argument("--no-combine", action="store_true", help="do not combine repeats of the same thing from one station")
         s.add_argument("--no-archive", action="store_true", help="do not record the original audio")

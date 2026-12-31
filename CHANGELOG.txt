@@ -1,0 +1,86 @@
+MORSE AI - CHANGELOG
+
+Newest first. Versions up to 18 were numbered 1 to 18; they are listed here as 0.1 to 0.18.
+Entries 0.2 to 0.13 were written afterwards by comparing the saved program files, so they cover the main changes only.
+Where a date is not certain it is left out. All of 0.1 to 0.13 were made between 26 and 30 December 2026.
+
+
+0.19   31 December 2026
+  - New version numbers: 18 becomes 0.18, and this one is 0.19.
+  - README.txt rewritten for other users, with every command and option. CHANGELOG.txt added. Both now come with every version.
+  - --version shows which version you have. The gpu command shows it too.
+  - --radio "NAME" notes your radio in the recordings. Before, every recording said Yaesu FTDX10.
+  - No change to the decoder or the network.
+
+0.18   31 December 2026
+  - New practice signals modelled on real contests: strong and weak stations taking turns on one pitch, close neighbours,
+    quick fading, slow AGC, contest wording. Training had used only weak, single stations after its warm-up.
+  - New network supplied: 96.7% of letters right on two real contests, against 94.9% for the one before (m4).
+  - Every training exam now ends with a REAL CONTESTS score, from 521 pieces of recordings from the air.
+  - New: master --from NAME, to train from any saved network. New: models air, to score every network on real contests.
+
+0.17   30 December 2026
+  - Turning the dial, or stopping, no longer loses what was already heard. In a replay of a real contest with an older network,
+    letters right rose from 87.6% to 90.5%.
+  - A callsign cut in half by the dial is no longer offered as a real one.
+  - The network m4 supplied in place of m1.
+
+0.16   30 December 2026
+  - Combines repeats: several poor copies of the same thing from one station give one good one. --no-combine turns it off.
+  - The first letters of a new signal are no longer lost in contest mode.
+
+0.15   30 December 2026
+  - Keeps the original audio in the archive folder, with a note of what was decoded beside each file.
+  - Safe learning: the program's own copy is never taken for the truth, and the network in use never changes by itself.
+  - Saved networks can be listed, tested, compared, switched and rolled back with the models command.
+  - Shows weak copy that earlier versions hid. --show probable brings the old behaviour back.
+  - New: n1mm command to check the link; N1MM by multicast; --share-window for other computers at home.
+  - Faults are noted in errors.txt and skipped instead of stopping the program.
+  - Fixed: a crash on a garbled word with a slash, a crash on a call with a doubtful letter, and stopping when MASTER.SCP was missing.
+  - Fixed: training ran out of graphics memory and was very slow.
+
+0.14   30 December 2026
+  - Callsign and grid locator recognition rebuilt: each is weighed on evidence and marked confirmed, probable or unconfirmed.
+  - Callsign lists, patterns and a watch list. Sensitivity settings. New: classify command, --explain, --raw, --spots, --config.
+
+0.13
+  - Knows over 60 contests and events and their exchanges: new contests command and --contest.
+  - N1MM call history files with --history. Picks out names, QTH, rig and so on in conversations.
+
+0.12
+  - Learns which pitches the radio's receive filter lets through and ignores the rest.
+  - Tests the graphics card and chooses the fastest training setting.
+
+0.11
+  - Puts missing spaces back between words that were run together.
+  - Ignores pulses, carriers and data signals that are not Morse.
+
+0.10
+  - Reads every station in the filter in listen mode; --single follows one. --record saves a copy of the audio.
+
+0.9
+  - Trains while listening, but only while CW is coming in: listen --master.
+
+0.8
+  - Collects practice clips from the radio: listen --collect.
+
+0.7
+  - Full-power training of a much larger network: the master command, with regular exams.
+
+0.6
+  - The levels command finds which input has the radio on it. Multichannel sound inputs supported.
+
+0.5
+  - Live window in the browser, with a waterfall and letters.
+
+0.4
+  - Works beside N1MM Logger+. Uses a callsign list. New: eartest, your ears against the decoder.
+
+0.3    26 December 2026
+  - Contest mode, reading several stations at once. Scans the ham bands with a radio under computer control.
+
+0.2
+  - Uses an NVIDIA graphics card. Can learn from recordings and live signals, and read the radio's frequency.
+
+0.1    26 December 2026
+  - First version: a neural network that reads Morse from a recording or a live input, trained on simulated signals.
