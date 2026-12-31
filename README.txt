@@ -7,6 +7,8 @@ A Morse code (CW) reader for weak signals. It listens to your radio's audio, rea
 inside the receive filter at once, and shows the text, the callsigns and the contest exchanges on
 screen. It was built so that someone who does not know code can follow a contest.
 
+It is free, open source software for the ham radio community, by Robert Nemitz, K9SAT.
+
 It never transmits. It has no transmit command. Your logger or your own key does all the sending.
 
 Contents:
@@ -26,6 +28,7 @@ Contents:
 13. Files and folders
 14. When something goes wrong
 15. How good is it?
+16. License
 
 
 1. WHAT YOU NEED
@@ -626,8 +629,8 @@ minimum, when leaving a radio unattended.
                                    send it along
   previous_version                 The program files from the        Yes
                                    version before
-  README.txt, CHANGELOG.txt        This guide, and what changed in   Yes
-                                   each version
+  README.txt, CHANGELOG.txt,       This guide, what changed in       Yes, but keep the license with
+  LICENSE.txt                      each version, and the license     any copy you share
   STATUS.md                        Development notes and test        Yes
                                    results
   example.wav                      A test recording                  Yes
@@ -694,3 +697,15 @@ recordings, so expect somewhat less on a new contest or another radio.
 - It handles about 9 to 42 WPM best, and the characters A to Z, 0 to 9 and / ? . , =
 
 Always check an unusual call or number before you log it.
+
+
+16. LICENSE
+===========
+
+Copyright (c) 2026 Robert Nemitz, K9SAT. Morse AI, including the network supplied with it, is free
+and open source under the MIT License. You may use it, change it and share it, as long as you keep
+the copyright and license notice with it. It comes with no warranty. The full text is in LICENSE.txt
+(LICENSE on GitHub).
+
+Python, PyTorch and the other packages it installs have their own licenses, and so do callsign lists
+such as MASTER.SCP, which are not included.
