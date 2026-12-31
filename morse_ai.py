@@ -9,6 +9,8 @@ morse_ai.py - neural-network Morse (CW) decoder for weak signals.
   python morse_ai.py listen --learn --rig localhost:4532 --scan auto
                                                    tune up and down the ham bands, learning
   python morse_ai.py contest --call K9SAT --n1mm   copy a contest alongside N1MM Logger+
+  python morse_ai.py listen --window               watch letters appear on a live waterfall
+                                                   (works with contest too)
   python morse_ai.py eartest                       your ears against the decoder, scored
   python morse_ai.py bands                         show the built-in CW frequencies
   python morse_ai.py study band.wav                learn from a long recording, no transcript
@@ -20,7 +22,7 @@ morse_ai.py - neural-network Morse (CW) decoder for weak signals.
 Output: UPPERCASE = confident, lowercase = best guess, treat with suspicion.
 SNR figures are key-down signal power against noise in a 2500 Hz bandwidth.
 """
-import argparse, copy, csv, glob, math, os, queue, re, shutil, socket, sys, threading, time
+import argparse, base64, copy, csv, glob, json, math, os, queue, re, shutil, socket, sys, threading, time
 import numpy as np
 import torch
 import torch.nn as nn
@@ -364,12 +366,16 @@ class Decoder:
         self.tone = tone
         self.last, self.last_t = " ", -1.0
         self.LAG, self.learner = lag, learner
+        self.ahead = []          # newest letters, still guesses: (char, time, confidence, pitch)
+
+    def now(self):
+        return self.t0 + len(self.buf) / AUDIO_FS
 
     def reset(self):
         """Forget the current station, for example after retuning."""
         self.t0 += len(self.buf) / AUDIO_FS
         self.done, self.last, self.last_t = self.t0, " ", self.t0
-        self.buf, self.tone = np.zeros(0, np.float32), self.fixed
+        self.buf, self.tone, self.ahead = np.zeros(0, np.float32), self.fixed, []
 
     def feed(self, audio, final=False):
         """Add audio; returns newly decoded [(char, time, confidence)]."""
@@ -394,7 +400,7 @@ class Decoder:
         a = max(self.t0, end - self.WINDOW)
         i0, i1 = round((a - self.t0) * AUDIO_FS), round((end - self.t0) * AUDIO_FS)
         x = self.buf[i0:i1]
-        since, self.done = self.done, until
+        since, self.done, self.ahead = self.done, until, []
         if len(x) < AUDIO_FS or not np.any(x):
             return []
         tones = [self.fixed] if self.fixed else find_tones(x, self.lo, self.hi)
@@ -436,6 +442,8 @@ class Decoder:
                 continue
             out.append((c, t, p))
             self.last, self.last_t = c, t
+        self.ahead = [(c, a + t, p, self.tone) for c, t, p in res[best]
+                      if a + t >= until and not (c == self.last and a + t - self.last_t < .12)]
         return out
 
 
@@ -776,7 +784,7 @@ class MultiDecoder(Decoder):
     def _window(self, end, until):
         a = max(self.t0, end - self.WINDOW)
         x = self.buf[round((a - self.t0) * AUDIO_FS):round((end - self.t0) * AUDIO_FS)]
-        since, self.done = self.done, until
+        since, self.done, self.ahead = self.done, until, []
         if len(x) < AUDIO_FS or not np.any(x):
             return []
         self.tracks = [k for k in self.tracks if end - k["seen"] < 10]
@@ -816,6 +824,8 @@ class MultiDecoder(Decoder):
                     continue
                 out.append((c, t, p, k["f"]))
                 k["last"], k["last_t"], k["seen"], k["n"] = c, t, end, k["n"] + 1
+            self.ahead += [(c, a + t, p, k["f"]) for c, t, p in res[i]
+                           if a + t >= until and not (c == k["last"] and a + t - k["last_t"] < .12)]
             k["lp"] = (a, lp[i])                 # kept so doubtful words can be re-read
         return sorted(out, key=lambda c: c[1])
 
@@ -1056,6 +1066,10 @@ class Contest:
     def over(self, tokens, now, band="", pitch=0):
         """tokens: [(text, confidence)]. Returns a list of events."""
         ev, i = [], 0
+        if self.to_me and self.prev == "them":
+            # Beside N1MM your own sending may not be audible, so a call only marks a report as
+            # yours when both came in one burst ("K1ABC 5NN 05"), not "K1ABC" ... "5NN 14".
+            self.prev = None
         # The rest of a report that arrived in two bursts, "5NN" then "15".
         if self.pending and tokens and abs(pitch - self.pending[3]) < 20:
             t, c = tokens[0]
@@ -1178,6 +1192,217 @@ class ContestLog:
             f.write(" ".join(f"<{k}:{len(v)}>{v}" for k, v in q.items() if v) + " <EOR>\n")
 
 
+PAGE = r'''<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Morse AI live</title><link rel="icon" href="data:,">
+<style>
+:root{--bg:#0d1117;--panel:#151b23;--line:#2a323d;--text:#e8edf2;--dim:#8a96a3;--me:#f2b84b;--call:#6fd3a8;--warn:#ff8a70}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:15px/1.45 "Segoe UI",system-ui,sans-serif;height:100vh;display:flex;flex-direction:column}
+header{display:flex;gap:20px;align-items:center;padding:8px 16px;flex-wrap:wrap}
+#freq{font-size:22px;font-weight:600;font-variant-numeric:tabular-nums}
+#status{color:var(--dim)}#status.bad{color:var(--warn);font-weight:600}
+#lev{margin-left:auto;display:flex;gap:8px;align-items:center;color:var(--dim)}
+#bar{width:120px;height:8px;background:var(--line)}#fill{height:100%;width:0;background:var(--call)}
+#fall{position:relative;height:42vh;min-height:220px;border-block:1px solid var(--line)}
+canvas{position:absolute;inset:0;width:100%;height:100%}
+main{flex:1;min-height:0;display:grid;grid-template-columns:3fr 2fr}
+main.solo{grid-template-columns:1fr}main.solo #right{display:none}
+section{padding:12px 16px;overflow:auto;min-height:0}
+#right{border-left:1px solid var(--line);background:var(--panel)}
+h2{font-size:13px;font-weight:600;color:var(--dim);margin:0 0 6px}
+.sig{display:grid;grid-template-columns:70px 1fr;gap:12px;padding:5px 0;border-bottom:1px solid var(--line);align-items:baseline}
+.hz{color:var(--dim);font-variant-numeric:tabular-nums}
+.txt{font:20px/1.4 Consolas,"DejaVu Sans Mono",monospace;overflow-wrap:anywhere;min-height:1.4em}
+.txt .lo{color:#b3bdc7}.txt .g{color:#7c8896}
+main.solo .txt{font-size:26px}
+#card{min-height:104px;padding-bottom:10px;margin-bottom:10px;border-bottom:1px solid var(--line)}
+#who{font:600 40px/1.15 Consolas,"DejaVu Sans Mono",monospace;color:var(--call)}
+#sent{font:24px/1.3 Consolas,"DejaVu Sans Mono",monospace}
+#note{color:var(--dim)}#note.warn{color:var(--warn);font-weight:600}
+#hist div{padding:3px 0;overflow-wrap:anywhere}#hist .hz{margin-right:10px}
+#hist .heard{color:var(--dim)}#hist .ev{color:var(--call)}#hist .info{color:var(--dim)}
+</style></head><body>
+<header><span id="freq"></span><span id="status">Connecting</span>
+<span id="lev">Audio level <span id="bar"><span id="fill" style="display:block"></span></span><span id="lvtxt"></span></span></header>
+<div id="fall"><canvas id="w"></canvas><canvas id="o"></canvas></div>
+<main id="m"><section><h2>Copying now</h2><div id="sigs"></div></section>
+<section id="right"><div id="card"><h2>Station</h2><div id="who">&nbsp;</div><div id="sent"></div><div id="note"></div></div>
+<h2>Finished lines</h2><div id="hist"></div></section></main>
+<script>
+const $=i=>document.getElementById(i),W=$('w'),O=$('o'),wc=W.getContext('2d'),oc=O.getContext('2d');
+const PX=2,ROW=250/8000;let lo=300,hi=1200,bins=1,me='',rows=[],letters=[],ahead=[],sigs=[],tEnd=0,drawn=0,dpr=1;
+// colour map: background, blue, teal, warm white
+const map=[];for(let i=0;i<256;i++){const s=[[13,17,23],[24,52,92],[38,128,140],[240,214,150],[255,255,245]],x=i/255*4,k=Math.min(3,x|0),f=x-k;map.push(s[k].map((a,j)=>a+(s[k+1][j]-a)*f))}
+function size(){dpr=devicePixelRatio||1;for(const c of [W,O]){c.width=c.clientWidth*dpr;c.height=c.clientHeight*dpr}wc.fillStyle='#0d1117';wc.fillRect(0,0,W.width,W.height)}
+addEventListener('resize',size);size();
+const y=f=>O.clientHeight*(1-(f-lo)/(hi-lo));
+let tmp=document.createElement('canvas');tmp.width=1;
+function paint(row){const w=PX*dpr|0;wc.drawImage(W,-w,0);if(tmp.height!=bins)tmp.height=bins;
+ const c=tmp.getContext('2d'),im=c.createImageData(1,bins);
+ for(let i=0;i<bins;i++){const m=map[row[bins-1-i]],k=i*4;im.data[k]=m[0];im.data[k+1]=m[1];im.data[k+2]=m[2];im.data[k+3]=255}
+ c.putImageData(im,0,0);wc.imageSmoothingEnabled=true;wc.drawImage(tmp,0,0,1,bins,W.width-w,0,w,W.height)}
+function overlay(){oc.setTransform(dpr,0,0,dpr,0,0);const w=O.clientWidth,h=O.clientHeight;oc.clearRect(0,0,w,h);
+ oc.font='12px "Segoe UI",system-ui,sans-serif';oc.textBaseline='middle';oc.textAlign='left';
+ for(let f=Math.ceil(lo/100)*100;f<hi;f+=100){if(f==lo)continue;oc.fillStyle='rgba(255,255,255,.06)';oc.fillRect(0,y(f),w,1);oc.fillStyle='#9aa6b2';oc.fillText(f+' Hz',6,y(f)-8)}
+ oc.font='600 17px Consolas,"DejaVu Sans Mono",monospace';oc.textAlign='center';oc.lineWidth=4;oc.strokeStyle='rgba(8,11,15,.85)';
+ const put=(l,g)=>{const x=w-(drawn-l[1])/ROW*PX-6;if(x<0||x>w)return;const yy=y(l[3])<34?y(l[3])+20:y(l[3])-20;oc.strokeText(l[0],x,yy);oc.fillStyle=g?'#8a96a3':l[2]<.7?'#c9b27c':'#fff';oc.fillText(l[0],x,yy)};
+ letters=letters.filter(l=>w-(drawn-l[1])/ROW*PX>-20);letters.forEach(l=>put(l,false));ahead.forEach(l=>put(l,true))}
+function frame(){let n=rows.length>40?rows.length:Math.min(rows.length,rows.length>12?4:2);for(;n--;){paint(rows.shift());drawn=tEnd-rows.length*ROW}
+ overlay();requestAnimationFrame(frame)}
+requestAnimationFrame(frame);
+function sig(f){let s=sigs.find(s=>Math.abs(s.f-f)<=20);if(!s){s={f,chars:[],g:[],seen:0};s.el=document.createElement('div');s.el.className='sig';
+ s.hz=document.createElement('span');s.hz.className='hz';s.tx=document.createElement('span');s.tx.className='txt';s.el.append(s.hz,s.tx);$('sigs').append(s.el);sigs.push(s)}return s}
+function span(p,t,c){const e=document.createElement('span');e.textContent=t;if(c)e.className=c;p.append(e);return e}
+function live(m){for(const l of m.chars){const s=sig(l[3]);const last=s.chars[s.chars.length-1];if(last&&l[1]-last[1]>2.5&&last[0]!=' ')s.chars.push([' ',l[1],1]);s.chars.push(l);s.seen=m.t}
+ sigs.forEach(s=>s.g=[]);for(const l of ahead){const s=sig(l[3]);s.g.push(l[0]);s.seen=m.t}
+ const solo=$('m').className=='solo',cap=solo?600:90;
+ sigs=sigs.filter(s=>{if(m.t-s.seen>(solo?120:20)){s.el.remove();return false}return true});
+ for(const s of sigs){s.chars=s.chars.slice(-cap);s.hz.textContent=Math.round(s.f)+' Hz';s.tx.textContent='';let run='',cl=null;
+  for(const l of s.chars){const c=l[2]<.7&&l[0]!=' '?'lo':'';if(c!==cl&&run){span(s.tx,run,cl);run=''}cl=c;run+=c?l[0].toLowerCase():l[0]}
+  if(run)span(s.tx,run,cl);if(s.g.length)span(s.tx,s.g.join(''),'g')}}
+function hist(cls,parts){const d=document.createElement('div');if(cls)d.className=cls;parts.forEach(p=>span(d,p[0],p[1]));$('hist').prepend(d);while($('hist').children.length>200)$('hist').lastChild.remove()}
+function note(t,w){$('note').textContent=t;$('note').className=w?'warn':''}
+const on={
+ hello(m){lo=m.lo;hi=m.hi;bins=m.bins;me=m.call;$('m').className=m.contest?'':'solo';$('hist').textContent='';$('sigs').textContent='';sigs=[];letters=[];ahead=[];$('status').textContent=m.source;$('status').className=''},
+ block(m){tEnd=m.t;const b=atob(m.rows);for(let i=0;i<b.length;i+=bins)rows.push(Uint8Array.from(b.slice(i,i+bins),c=>c.charCodeAt(0)));
+  if(!drawn||drawn>m.t)drawn=m.t;ahead=m.ahead;letters.push(...m.chars.filter(c=>c[0]!=' '));live(m);
+  $('fill').style.width=Math.max(0,Math.min(100,(m.level+60)/60*100))+'%';const clip=m.level>-1,none=m.level<-75;
+  $('fill').style.background=clip?'var(--warn)':'';$('lvtxt').textContent=clip?'too loud':none?'no sound':''},
+ line(m){hist('',[[m.time,'hz'],[m.hz+' Hz','hz'],[m.text],...(m.heard?[['   heard '+m.heard,'heard']]:[])])},
+ call(m){$('who').textContent=m.call;$('sent').textContent='';note(Math.round(m.conf*100)+'% sure'+(m.dupe?', worked before':'')+(m.hint?', '+m.hint:''),m.dupe||m.conf<.9)},
+ exchange(m){$('who').textContent=m.call;$('sent').textContent='599 '+(m.got||'?');note(m.got?Math.round(m.conf*100)+'% sure':'exchange missed',!m.got||m.conf<.9)},
+ clear(){$('who').textContent='\u00a0';$('sent').textContent='';note('')},
+ logged(m){hist('ev',[[m.text]])},info(m){hist('info',[[m.text]])},
+ freq(m){$('freq').textContent=m.mhz.toFixed(4)+' MHz'},
+ retune(){sigs.forEach(s=>s.el.remove());sigs=[];ahead=[];letters=[]}};
+const es=new EventSource('/events');es.onmessage=e=>{const m=JSON.parse(e.data);on[m.kind](m)};
+es.onerror=()=>{$('status').textContent='Decoder stopped. This page reconnects when it runs again.';$('status').className='bad'};
+</script></body></html>
+'''
+
+
+class LiveView:
+    """The --window display: a page in your browser, served to this computer only."""
+    NFFT, HOP = 1024, 250
+
+    def __init__(self, a, source, contest=False):
+        import http.server, webbrowser
+        self.lo, self.hi = a.low, a.high
+        f = np.fft.rfftfreq(self.NFFT, 1 / AUDIO_FS)
+        self.pick = np.nonzero((f >= a.low) & (f <= a.high))[0]
+        self.tail, self.floor = np.zeros(512, np.float32), None
+        self.win = np.hanning(512)
+        self.lock, self.clients, self.past = threading.Lock(), [], []
+        self.hello = dict(kind="hello", lo=a.low, hi=a.high, bins=len(self.pick), source=source,
+                          contest=contest, call=getattr(a, "call", "").upper())
+        self.mhz = None
+        view = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                host = self.headers.get("Host", "").rsplit(":", 1)[0]
+                if host not in ("127.0.0.1", "localhost") or self.path not in ("/", "/events"):
+                    return self.send_error(404)
+                self.close_connection = True
+                self.send_response(200)
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Connection", "close")
+                if self.path == "/":
+                    body = PAGE.encode()
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                q = queue.Queue(400)
+                with view.lock:
+                    for m in [view.hello] + ([view.mhz] if view.mhz else []) + view.past:
+                        q.put_nowait(json.dumps(m))
+                    view.clients.append(q)
+                try:
+                    while True:
+                        m = q.get()
+                        if m is None:
+                            return
+                        self.wfile.write(f"data: {m}\n\n".encode())
+                        self.wfile.flush()
+                except OSError:                  # the page was closed
+                    pass
+                finally:
+                    with view.lock:
+                        if q in view.clients:
+                            view.clients.remove(q)
+
+        class Server(http.server.ThreadingHTTPServer):
+            daemon_threads = True
+            allow_reuse_address = os.name != "nt"
+
+        for port in (a.window_port, 0):
+            try:
+                self.server = Server(("127.0.0.1", port), Handler)
+                break
+            except OSError:
+                if not port:
+                    raise
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}/"
+        print(f"Live window: {self.url}")
+        try:
+            webbrowser.open(self.url)
+        except Exception:
+            pass                                 # no browser: the address is printed above
+
+    def send(self, kind, keep=True, **m):
+        m["kind"] = kind
+        text = json.dumps(m)
+        with self.lock:
+            if kind == "freq":
+                self.mhz = m
+            elif keep:
+                self.past = (self.past + [m])[-60:]
+            for q in list(self.clients):
+                try:
+                    q.put_nowait(text)
+                except queue.Full:               # page asleep in the background: drop it, it reconnects
+                    self.clients.remove(q)
+                    while not q.empty():
+                        q.get_nowait()
+                    q.put_nowait(None)
+
+    def block(self, x, d, chars):
+        """One block of audio with whatever has just been decoded."""
+        y = np.concatenate([self.tail, x])
+        n = (len(y) - 512) // self.HOP
+        fr = np.lib.stride_tricks.sliding_window_view(y, 512)[self.HOP:self.HOP * n + 1:self.HOP] * self.win
+        self.tail = y[self.HOP * n:]
+        db = 10 * np.log10(np.abs(np.fft.rfft(fr, self.NFFT)[:, self.pick]) ** 2 + 1e-9)
+        level = float(20 * np.log10(np.abs(x).max() + 1e-9)) if len(x) else -99.0
+        if len(db):
+            mid = float(np.median(db))
+            self.floor = mid if self.floor is None else .95 * self.floor + .05 * mid
+            db = np.clip((db - self.floor + 1) * 8, 0, 255).astype(np.uint8)
+        tidy = lambda cs: [[c, round(t, 2), round(p, 2), round(f, 1)] for c, t, p, f in cs]
+        self.send("block", False, t=round(d.now(), 3), rows=base64.b64encode(db.tobytes()).decode(),
+                  level=round(level, 1), chars=tidy(chars), ahead=tidy(d.ahead))
+
+    def close(self):
+        with self.lock:
+            for q in self.clients:
+                try:
+                    q.put_nowait(None)
+                except queue.Full:
+                    pass
+        time.sleep(.2)
+        self.server.shutdown()
+
+
 def audio_source(a, what):
     """Yield (block at AUDIO_FS, seconds) from the sound card until Ctrl+C."""
     sd, q = get_sounddevice(), queue.Queue()
@@ -1222,12 +1447,23 @@ def cmd_contest(a):
     total = len(log.rows) if log else 0
     d, overs = MultiDecoder(load_model(a.model), None, a.low, a.high, a.delay), Overs()
     mhz = 0.0
+    view = LiveView(a, f"{a.call.upper()} contest mode" + (f", replaying {os.path.basename(a.wav)}" if a.wav else ""),
+                    True) if a.window else None
+    if view and DEV.type == "cuda":
+        d.STEP = 0.25
+
+    def tell(kind, **m):
+        if view:
+            view.send(kind, **m)
 
     def watch():
         """Follow N1MM: a retune clears the old station, a typed call becomes the one we expect."""
         for e in radio.poll():
             if e[0] == "freq":
                 print(f"--- {e[1]:.4f} MHz")
+                tell("freq", mhz=e[1])
+                tell("retune")
+                tell("clear")
                 d.reset()
                 d.tracks, overs.open = [], {}
                 c.reset(None)
@@ -1236,26 +1472,40 @@ def cmd_contest(a):
                     book.recent[e[1]] = 1
                 if c.call != e[1]:
                     c.reset(e[1], 1.0)
+                    tell("call", call=e[1], conf=1.0, dupe=(e[1], band_of(radio.freq)) in c.worked, hint="from N1MM")
             elif e[0] == "logged":
                 c.worked.add((e[1], e[2]))
                 c.reset(None)
+                tell("logged", text=f"Logged in N1MM: {e[1]}")
+                tell("clear")
 
     def report(events, mhz):
         nonlocal total
         for e in events:
             if e[0] == "call":
+                tell("call", call=e[1], conf=e[2], dupe=bool(e[3]), hint=e[4].strip())
                 print(f"      >>> {e[1]}  ({e[2]:.0%})" + ("  WORKED BEFORE" if e[3] else "") + e[4])
             elif e[0] == "exchange":
+                tell("exchange", call=e[1], got=e[2], conf=e[3])
                 print(f"      >>> {e[1]} sent you: 599 {e[2] or '(exchange missed)'}  ({e[3]:.0%})")
             elif log:
                 log.add(*e[1:], band_of(mhz) or a.band, mhz)
                 total += 1
+                tell("logged", text=f"Logged {total}: {e[1]}  sent {e[2]}  received {e[3] or '?'}"
+                     + ("  (check this one)" if e[4] < .9 else ""))
                 print(f"      *** LOGGED {total}: {e[1]}  sent {e[2]}  received {e[3] or '?'}"
                       + ("  CHECK THIS ONE" if e[4] < .9 else "") + ("  DUPE" if e[5] else "")
                       + (f"   next number {c.serial:03d}" if c.serial else ""), flush=True)
     if a.wav:
         w = read_wav(a.wav)
-        source = (w[i:i + 2000] for i in range(0, len(w), 2000))
+
+        def replay():
+            start = time.time()
+            for i in range(0, len(w), 2000):
+                if view:                         # at the speed it was recorded, to watch
+                    time.sleep(max(0, start + (i + 2000) / AUDIO_FS - time.time()))
+                yield w[i:i + 2000]
+        source = replay()
     else:
         source = audio_source(a, "Contest mode, listening to")
     try:
@@ -1263,7 +1513,10 @@ def cmd_contest(a):
             if radio:
                 watch()
                 mhz = radio.freq
-            heard = overs.add(d.feed(x), d.done)
+            new = d.feed(x)
+            if view:
+                view.block(x, d, new)
+            heard = overs.add(new, d.done)
             for f, cs, text in heard:
                 if len(text) < 2 and not c.pending:
                     continue
@@ -1273,12 +1526,17 @@ def cmd_contest(a):
                 changed = clean(best).replace(" ", "") != clean(text).replace(" ", "")
                 print(f"{time.strftime('%H:%M:%S')} {f:5.0f} Hz  {best}"
                       + (f"      (heard: {text})" if changed else ""), flush=True)
+                tell("line", time=time.strftime("%H:%M:%S"), hz=round(f), text=best, heard=text if changed else "")
                 mhz = link.mhz() if link else radio.freq if radio else 0.0
+                if link and mhz:
+                    tell("freq", mhz=mhz)
                 report(c.over(toks, d.done, band_of(mhz) or a.band, f), mhz)
             report(c.settle(d.done), mhz)
     except KeyboardInterrupt:
         pass
     report(c.settle(d.done, True), mhz)
+    if view:
+        view.close()
     if log:
         print(f"\n{total} contacts in {log.csv} and {log.adi}")
 
@@ -1347,6 +1605,11 @@ def cmd_listen(a):
     if a.rig:
         rig = Scanner(RigLink(a.rig), a.scan, a.scan_step, a.dwell, a.stay)
         print(f"Sweeping up and down {len(rig.stops)} stops: {a.scan}")
+    view = LiveView(a, f"Listening to {name}") if a.window else None
+    if view and DEV.type == "cuda":
+        d.STEP = 0.25
+    if view and rig:
+        view.send("freq", mhz=rig.freq / 1e6)
     shown, col = None, 0
     try:
         with sd.InputStream(device=dev, samplerate=fs, channels=1, blocksize=fs // 4,
@@ -1363,11 +1626,17 @@ def cmd_listen(a):
                 if skip:                         # let the radio settle after tuning
                     skip -= 1
                     continue
-                new = d.feed(sps.resample_poly(x, AUDIO_FS // g, fs // g))
+                x = sps.resample_poly(x, AUDIO_FS // g, fs // g)
+                new = d.feed(x)
+                if view:
+                    view.block(x, d, [(*c, d.tone) for c in new])
                 if rig and rig.should_move(now, new, d.buf, a.low, a.high):
                     rig.next(now)
                     d.reset()
                     shown, skip = None, 2
+                    if view:
+                        view.send("freq", mhz=rig.freq / 1e6)
+                        view.send("retune", False)
                     while not q.empty():         # drop audio from the old frequency
                         now += len(q.get()) / fs
                     continue
@@ -1392,6 +1661,8 @@ def cmd_listen(a):
     finally:
         if learner:
             learner.stop.set()
+        if view:
+            view.close()
         if log:
             log.close()
 
@@ -1488,6 +1759,10 @@ def main():
             s.add_argument("--high", type=float, default=1200, help="search up to this pitch")
             s.add_argument("--delay", type=float, default=2.0, help="seconds of look-ahead; more is more accurate")
         return s
+
+    def window(s):
+        s.add_argument("--window", action="store_true", help="live waterfall and letters in your browser")
+        s.add_argument("--window-port", type=int, default=8073)
     add("devices", cmd_devices)
     add("gpu", cmd_gpu)
     add("bands", cmd_bands)
@@ -1504,11 +1779,13 @@ def main():
     s.add_argument("--n1mm-port", type=int, default=12060)
     s.add_argument("--log", default="contest_log", help="log name, without extension")
     s.add_argument("--wav", help="practise on a recording instead of live audio")
+    window(s)
     s = add("study", cmd_study, True)
     s.add_argument("wav", nargs="+")
     s.add_argument("--rounds", type=int, default=3)
     s.add_argument("--folder", default=os.path.join(HERE, "heard"))
     s = add("listen", cmd_listen, True)
+    window(s)
     s.add_argument("--device", help="input number or name from the devices command")
     s.add_argument("--learn", action="store_true", help="keep learning from what it hears")
     s.add_argument("--folder", default=os.path.join(HERE, "heard"), help="where learning clips are kept")
