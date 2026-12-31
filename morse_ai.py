@@ -793,7 +793,7 @@ class Learner:
         self.model, self.path, self.folder, self.log = model, path, folder, log
         self.lock = threading.Lock()
         self.clips, self.tests, self.noise = [], [], []
-        self.new, self.next_t, self.next_noise, self.decoder = 0, 0.0, 0.0, None
+        self.new, self.next_t, self.next_noise, self.decoder = 0, {}, 0.0, None
         self.stop = threading.Event()
         self.ref = None
         os.makedirs(folder, exist_ok=True)
@@ -826,7 +826,7 @@ class Learner:
             else:
                 self.clips = (self.clips + [(x, text)])[-self.KEEP_MAX:]
 
-    def offer(self, x, chars, t):
+    def offer(self, x, chars, t, pitch=0):
         heard = [c[1] for c in chars if c[0] != " " and c[2] >= 0.8]
         if len(heard) >= 3:                      # real Morse, not a chance blip in the noise
             self.last_cw = max(self.last_cw, time.time() - max(0.0, len(x) / BB_FS - heard[-1]))
@@ -837,8 +837,9 @@ class Learner:
             return
         x = x[:n] / (np.sqrt(np.mean(np.abs(x[:n]) ** 2)) + 1e-12)
         letters = [c for c in chars if c[0] != " "]
-        if len(letters) >= 8 and min(c[2] for c in chars) >= 0.9 and t >= self.next_t:
-            self.next_t = t + Decoder.WINDOW
+        if len(letters) >= 8 and min(c[2] for c in chars) >= 0.9 \
+                and t >= self.next_t.get(round(pitch / 25), 0):
+            self.next_t[round(pitch / 25)] = t + Decoder.WINDOW
             text = "".join(c[0] for c in chars).strip()
         elif not letters and t >= self.next_noise and self.active():
             self.next_noise = t + 2 * Decoder.WINDOW
@@ -1003,7 +1004,7 @@ def cmd_study(a):
     lr = Learner(load_model(a.model), a.model, a.folder)
     for w in a.wav:
         d = Decoder(lr.model, a.tone, a.low, a.high, a.delay, lr)
-        lr.next_t = lr.next_noise = 0.0
+        lr.next_t, lr.next_noise = {}, 0.0
         d.feed(read_wav(w), final=True)
         print(f"{w}: {len(lr.clips) + len(lr.tests)} clear clips and {len(lr.noise)} noise clips so far")
     if len(lr.clips) < lr.NEED or not lr.tests:
@@ -1236,6 +1237,10 @@ class MultiDecoder(Decoder):
         super().__init__(*args, **kw)
         self.tracks = []
 
+    def reset(self):
+        super().reset()
+        self.tracks = []
+
     def _window(self, end, until):
         a = max(self.t0, end - self.WINDOW)
         x = self.buf[round((a - self.t0) * AUDIO_FS):round((end - self.t0) * AUDIO_FS)]
@@ -1282,6 +1287,11 @@ class MultiDecoder(Decoder):
             self.ahead += [(c, a + t, p, k["f"]) for c, t, p in res[i]
                            if a + t >= until and not (c == k["last"] and a + t - k["last_t"] < .12)]
             k["lp"] = (a, lp[i])                 # kept so doubtful words can be re-read
+        if self.learner:
+            for i in kept:
+                self.learner.offer(bb[i], res[i], end, tones[i])
+            if not kept:
+                self.learner.offer(bb[0], [], end)
         return sorted(out, key=lambda c: c[1])
 
 
@@ -1501,6 +1511,8 @@ class Contest:
         self.pending, self.logged = None, True
         if not self.theirs:
             conf = 0.0
+        elif len(self.theirs) == 1:              # usually a number that lost a digit
+            conf = min(conf, 0.7)
         mine = f"{self.serial:03d}" if self.serial else (self.sent or self.mine)
         ev = [("qso", self.call, mine, self.theirs, min(self.conf, conf), (self.call, band) in self.worked)]
         self.worked.add((self.call, band))
@@ -1586,7 +1598,7 @@ class Contest:
                     self.mine = text
                 else:
                     self.theirs = text
-                    ev.append(("exchange", self.call, text, min(cs)))
+                    ev.append(("exchange", self.call, text, min(cs + [0.7] * (len(text) == 1))))
                 if self.theirs is not None and self.mine is not None and not self.logged \
                         and not self.pending and now - self.saw_me < 120:
                     self.pending = (now, band, min(cs), pitch)
@@ -1600,8 +1612,8 @@ class Contest:
 
 class Overs:
     """Groups letters into bursts of sending, one group per signal."""
-    def __init__(self):
-        self.open = {}
+    def __init__(self, longest=None):
+        self.open, self.longest = {}, longest    # longest: report a long passage in pieces
 
     def add(self, chars, frontier):
         for c, t, p, f in chars:
@@ -1614,7 +1626,8 @@ class Overs:
             real = [(c, t) for c, t, _ in cs if c != " "]
             dits = [(t - u) / (DITS[c] + 3) for (_, u), (c, t) in zip(real, real[1:])]
             wait = 27 * float(np.median(dits)) + .1 if len(dits) > 1 else 1.5
-            if frontier - ts[-1] > min(max(wait, .9), 2.2):
+            if frontier - ts[-1] > min(max(wait, .9), 2.2) or (
+                    self.longest and len(cs) > self.longest and cs[-1][0] == " "):
                 done.append((ts[-1], f, self.open.pop(f)))
         return [(f, cs, show(cs).strip()) for _, f, cs in sorted(done, key=lambda d: d[0]) if cs]
 
@@ -1661,7 +1674,7 @@ header{display:flex;gap:20px;align-items:center;padding:8px 16px;flex-wrap:wrap}
 #fall{position:relative;height:42vh;min-height:220px;border-block:1px solid var(--line)}
 canvas{position:absolute;inset:0;width:100%;height:100%}
 main{flex:1;min-height:0;display:grid;grid-template-columns:3fr 2fr}
-main.solo{grid-template-columns:1fr}main.solo #right{display:none}
+main.multi #card{display:none}main.solo{grid-template-columns:1fr}main.solo #right{display:none}
 section{padding:12px 16px;overflow:auto;min-height:0}
 #right{border-left:1px solid var(--line);background:var(--panel)}
 h2{font-size:13px;font-weight:600;color:var(--dim);margin:0 0 6px}
@@ -1710,15 +1723,15 @@ function sig(f){let s=sigs.find(s=>Math.abs(s.f-f)<=20);if(!s){s={f,chars:[],g:[
 function span(p,t,c){const e=document.createElement('span');e.textContent=t;if(c)e.className=c;p.append(e);return e}
 function live(m){for(const l of m.chars){const s=sig(l[3]);const last=s.chars[s.chars.length-1];if(last&&l[1]-last[1]>2.5&&last[0]!=' ')s.chars.push([' ',l[1],1]);s.chars.push(l);s.seen=m.t}
  sigs.forEach(s=>s.g=[]);for(const l of ahead){const s=sig(l[3]);s.g.push(l[0]);s.seen=m.t}
- const solo=$('m').className=='solo',cap=solo?600:90;
- sigs=sigs.filter(s=>{if(m.t-s.seen>(solo?120:20)){s.el.remove();return false}return true});
+ const solo=$('m').className=='solo',cap=solo?600:$('m').className?220:90;
+ sigs=sigs.filter(s=>{if(m.t-s.seen>(solo?120:$('m').className?45:20)){s.el.remove();return false}return true});
  for(const s of sigs){s.chars=s.chars.slice(-cap);s.hz.textContent=Math.round(s.f)+' Hz';s.tx.textContent='';let run='',cl=null;
   for(const l of s.chars){const c=l[2]<.7&&l[0]!=' '?'lo':'';if(c!==cl&&run){span(s.tx,run,cl);run=''}cl=c;run+=c?l[0].toLowerCase():l[0]}
   if(run)span(s.tx,run,cl);if(s.g.length)span(s.tx,s.g.join(''),'g')}}
 function hist(cls,parts){const d=document.createElement('div');if(cls)d.className=cls;parts.forEach(p=>span(d,p[0],p[1]));$('hist').prepend(d);while($('hist').children.length>200)$('hist').lastChild.remove()}
 function note(t,w){$('note').textContent=t;$('note').className=w?'warn':''}
 const on={
- hello(m){lo=m.lo;hi=m.hi;bins=m.bins;me=m.call;$('m').className=m.contest?'':'solo';$('hist').textContent='';$('sigs').textContent='';sigs=[];letters=[];ahead=[];$('status').textContent=m.source;$('status').className=''},
+ hello(m){lo=m.lo;hi=m.hi;bins=m.bins;me=m.call;$('m').className=m.contest?'':m.single?'solo':'multi';$('hist').textContent='';$('sigs').textContent='';sigs=[];letters=[];ahead=[];$('status').textContent=m.source;$('status').className=''},
  block(m){tEnd=m.t;const b=atob(m.rows);for(let i=0;i<b.length;i+=bins)rows.push(Uint8Array.from(b.slice(i,i+bins),c=>c.charCodeAt(0)));
   if(!drawn||drawn>m.t)drawn=m.t;ahead=m.ahead;letters.push(...m.chars.filter(c=>c[0]!=' '));live(m);
   $('fill').style.width=Math.max(0,Math.min(100,(m.level+60)/60*100))+'%';const clip=m.level>-1,none=m.level<-75;
@@ -1740,7 +1753,7 @@ class LiveView:
     """The --window display: a page in your browser, served to this computer only."""
     NFFT, HOP = 1024, 250
 
-    def __init__(self, a, source, contest=False):
+    def __init__(self, a, source, contest=False, single=False):
         import http.server, webbrowser
         self.lo, self.hi = a.low, a.high
         f = np.fft.rfftfreq(self.NFFT, 1 / AUDIO_FS)
@@ -1749,7 +1762,7 @@ class LiveView:
         self.win = np.hanning(512)
         self.lock, self.clients, self.past = threading.Lock(), [], []
         self.hello = dict(kind="hello", lo=a.low, hi=a.high, bins=len(self.pick), source=source,
-                          contest=contest, call=getattr(a, "call", "").upper())
+                          contest=contest, single=single, call=getattr(a, "call", "").upper())
         self.mhz = None
         view = self
 
@@ -2040,7 +2053,9 @@ def cmd_eartest(a):
 
 def cmd_listen(a):
     sd = get_sounddevice()
-    d, q = make_decoder(a), queue.Queue()
+    single = a.single or a.tone
+    d, q = make_decoder(a) if single else MultiDecoder(load_model(a.model), None, a.low, a.high, a.delay), queue.Queue()
+    overs = Overs(45)
     learner = None
     a.collect = a.collect or a.master
     trainer = None
@@ -2075,11 +2090,21 @@ def cmd_listen(a):
     if a.rig:
         rig = Scanner(RigLink(a.rig), a.scan, a.scan_step, a.dwell, a.stay, a.filter)
         print(f"Sweeping up and down {len(rig.stops)} stops: {a.scan}")
-    view = LiveView(a, f"Listening to {name}") if a.window else None
+    view = LiveView(a, f"Listening to {name}", single=bool(single)) if a.window else None
     if view and DEV.type == "cuda":
         d.STEP = 0.25
     if view and rig:
         view.send("freq", mhz=rig.freq / 1e6)
+    tape, taped = None, 0.0
+    if a.record:
+        import wave
+        if os.path.exists(a.record):
+            sys.exit(f"{a.record} already exists. Choose another name.")
+        tape = wave.open(a.record, "wb")
+        tape.setparams((1, 2, AUDIO_FS, 0, "NONE", ""))
+        print(f"Recording the first {a.record_minutes:g} minutes to {a.record}")
+    if not single:
+        print("Reading every CW signal in the receive filter. Each line is one station.\n")
     shown, col = None, 0
     try:
         mono = LoudestChannel()
@@ -2099,18 +2124,38 @@ def cmd_listen(a):
                     skip -= 1
                     continue
                 x = sps.resample_poly(x, AUDIO_FS // g, fs // g)
+                if tape:
+                    tape.writeframes((np.clip(x, -1, 1) * 32767).astype("<i2").tobytes())
+                    taped += len(x) / AUDIO_FS
+                    if taped >= a.record_minutes * 60:
+                        tape.close()
+                        tape = None
+                        print(f"\n[recording finished: {a.record}]")
                 new = d.feed(x)
                 if view:
-                    view.block(x, d, [(*c, d.tone) for c in new])
-                if rig and rig.should_move(now, new, d.buf, a.low, a.high):
+                    view.block(x, d, [(*c, d.tone) for c in new] if single else new)
+                if rig and rig.should_move(now, [c[:3] for c in new], d.buf, a.low, a.high):
                     rig.next(now)
                     d.reset()
+                    overs.open = {}
                     shown, skip = None, 2
                     if view:
                         view.send("freq", mhz=rig.freq / 1e6)
                         view.send("retune", False)
                     while not q.empty():         # drop audio from the old frequency
                         now += len(q.get()) / fs
+                    continue
+                if not single:
+                    for f, cs, text in overs.add(new, d.done):
+                        if len(text) < 2:
+                            continue
+                        stamp = time.strftime("%H:%M:%S")
+                        line = f"{stamp}  " + (f"{rig.freq / 1e6:.4f} MHz  " if rig else "") + f"{f:4.0f} Hz  {text}"
+                        print(line, flush=True)
+                        if view:
+                            view.send("line", time=stamp, hz=round(f), text=text, heard="")
+                        if log:
+                            log.write(line + "\n"); log.flush()
                     continue
                 if not new:
                     continue
@@ -2134,6 +2179,9 @@ def cmd_listen(a):
         if learner:
             learner.stop.set()
             learner.tell("stop")
+        if tape:
+            tape.close()
+            print(f"Recording saved: {a.record}")
         if trainer and trainer.poll() is None:
             print("The training window is saving its progress. Press Enter there when it has finished.")
         if view:
@@ -2265,6 +2313,9 @@ def main():
     s = add("listen", cmd_listen, True)
     window(s)
     s.add_argument("--device", help="input number or name from the devices command")
+    s.add_argument("--record", help="also save the audio to this .wav file")
+    s.add_argument("--record-minutes", type=float, default=10)
+    s.add_argument("--single", action="store_true", help="follow one station instead of reading them all")
     s.add_argument("--learn", action="store_true", help="keep learning from what it hears")
     s.add_argument("--master", action="store_true",
                    help="also train at full power, only while CW is being received")
