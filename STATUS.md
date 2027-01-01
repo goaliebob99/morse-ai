@@ -245,6 +245,11 @@ held nearly half the errors. Most errors are single letters inside ordinary word
 - The cut number 4T5T (TIM 4T5T, member 4050) is listed as a callsign, and as Confirmed after three hearings. In a contest, a word after a name that reads
   as a number with T for 0 should count as the exchange.
 - SEND YOUR CALL stays up while the running station is already working somebody else.
+- New command, `send`, asked for by K9SAT so that people can send in W1AW bulletins. `send --w1aw` finds the newest recording made during a bulletin
+  (5, 8 and 11 pm Eastern, Monday to Friday, summer time allowed for), or `send --hours N` takes the last N hours. It zips the sound and `.json` files with
+  `errors.txt`, adds a note (UTC start, frequency, radio, antenna, filter, state or grid, remarks), warns above 20 MB for email and 25 MB for GitHub, then opens the
+  GitHub form and the folder holding the zip. The person presses Submit: nothing leaves the PC by itself, and no password or key is in the program.
+  Update RECORDING_W1AW.md and README section 8 to use it.
 
 ## Log
 
