@@ -9,7 +9,7 @@ body:
         Thank you! Recordings from other radios, antennas and fists are the best way to improve this program.
 
         **Everything here is public**, including the audio, the `.json` files and your callsign. To send it privately, email **k9sat@arrl.net** instead.
-        Section 8 of the README shows how to make the zip.
+        Section 8 of the README shows how to make the zip. Recording W1AW? Follow [these steps](https://github.com/goaliebob99/morse-ai/blob/main/RECORDING_W1AW.md).
   - type: textarea
     id: files
     attributes:
@@ -23,6 +23,12 @@ body:
       label: What was really sent, if you know
       description: "The most useful thing of all, even one line. Give the time, the frequency, what was sent and what the program showed."
       placeholder: "0312Z, 7.031, K5OT sent TEST K5OT, it showed TEST K5O"
+  - type: input
+    id: start
+    attributes:
+      label: Date and start time in UTC, and the frequency
+      description: "Needed to match a W1AW bulletin to its published text. The .json files from Morse AI already hold the time."
+      placeholder: 2027-01-05 2200Z, 7.0475 MHz
   - type: input
     id: radio
     attributes:
@@ -54,7 +60,7 @@ body:
     attributes:
       label: Program version
       description: "From: python morse_ai.py --version"
-      placeholder: "0.19"
+      placeholder: "0.20"
   - type: checkboxes
     id: ok
     attributes:

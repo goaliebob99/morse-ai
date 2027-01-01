@@ -232,6 +232,10 @@ While it listens, the program keeps the original audio in the archive folder, be
 Those recordings are the best way to improve it, above all from other radios, antennas and kinds of
 sending.
 
+Most wanted: recordings where it is known exactly what was sent. W1AW bulletins are ideal, because
+their text is published. Step-by-step instructions:
+https://github.com/goaliebob99/morse-ai/blob/main/RECORDING_W1AW.md
+
 What is in them: five-minute sound files (.flac, or .wav if soundfile is not installed), each with a
 .json file beside it. The .json holds the time, the frequency if known, the input's name, the
 network used, and what was decoded. It is receiver audio only. It does not record your microphone,
@@ -279,8 +283,8 @@ Steps
 An hour is roughly 40 to 130 MB as .flac, depending on the sound card. For a problem, the ten
 minutes around it are plenty.
 
-Recordings are used to test and improve the decoder. Short pieces may be included with the program
-as part of its test, so send only what you are happy to share.
+Recordings are used to train, test and improve the decoder. Short pieces may be included with the
+program as part of its test, so send only what you are happy to share.
 
 Always send the .flac and .json files together. Do not convert the audio to MP3, which throws away
 the weak detail that matters.
