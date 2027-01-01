@@ -1,4 +1,4 @@
-(This guide belongs to version 0.19. CHANGELOG.txt lists what changed.)
+(This guide belongs to version 0.20. CHANGELOG.txt lists what changed.)
 
 MORSE AI
 ========
@@ -149,6 +149,20 @@ Letters
 - Each line in the text window gives the time, the pitch in Hz and what was sent. Two stations at
   different pitches get separate lines.
 - When you turn the dial, it first shows what it had already heard. The last word may be cut short.
+
+Likely words. In listen, a doubtful word is read a second time by its sense, as a person would. In
+the window the likely words are underlined, with heard: and the original copy below them. In the
+text window the original comes first, then a line marked likely:.
+
+- It moves loose spaces (KEY ING, BUTHVE A BUG) and repairs a letter only where the decoder itself
+  was in doubt.
+- CW shorthand such as ES, UR, FB, TNX and HNY counts as words, so it is not turned into English.
+- Letters in callsigns, signal reports, numbers, grids, and words after NAME, OP or QTH are never
+  changed. A callsign may have a gap in it closed.
+- A line that is mostly unreadable, a word with two likely answers, and an odd word sent twice are
+  left as heard.
+- It is still a guess. Look at the heard: line when it matters.
+- It is never used in contest, and recordings keep only what was heard. --no-repair turns it off.
 
 Callsigns are judged separately from the text, which is always shown exactly as decoded.
 
@@ -371,7 +385,9 @@ All the shared options, and:
   Option               Meaning                                                        If left out
   ------------------   ------------------------------------------------------------   --------------
   --log FILE           Adds the text to a file as well                                off
-  --single             Follows one station only                                       reads them all
+  --single             Follows one station only, without likely words                 reads them all
+  --no-repair          Shows only what was heard, without likely words for doubtful   repairs
+                       ones
   --record FILE.wav    Also saves a small copy of the audio                           off
   --record-minutes N   Length of that copy                                            10
   --collect            Saves short clips for the master command                       off
@@ -613,6 +629,8 @@ minimum, when leaving a radio unattended.
   morse_ai.py and the other .py    The program                       No
   files
   morse_model.pt                   The network in use                No
+  words.txt                        English words and how common      No
+                                   they are, for likely words
   models                           Saved networks and their          Not if you want to go back
                                    record, models.json
   archive                          Recordings of the original        Yes, but they are useful
@@ -678,17 +696,20 @@ and work there. The two folders do not affect each other.
 ===================
 
 On 521 pieces of two real contests, received on one station's FTDX10, the network supplied since
-version 0.18 (31 December 2026) read:
+version 0.20 (m19, 31 December 2026) read:
 
                             Letters right
   -----------------------   -------------
-  All                       96.7%
-  Clear signals             98.4%
-  Weak or crowded signals   87.1%
+  All                       97.3%
+  Clear signals             98.7%
+  Weak or crowded signals   89.4%
 
-88% of the pieces had no mistake. The practice signals were designed after studying those same
+91% of the pieces had no mistake. The practice signals were designed after studying those same
 recordings, so expect somewhat less on a new contest or another radio.
 
+- It copied a W1AW bulletin, with slow fading, at 96.2% of letters right. Likely words raised whole
+  words right from 316 to 337 of 384.
+- Hand-sent contacts are harder, because the spacing is loose. That has not been measured yet.
 - On ten minutes of simulated noise it printed no false letters.
 - The weakest areas are signals deep in the noise, heavy static crashes, and two stations very close
   in pitch.
@@ -706,6 +727,9 @@ Copyright (c) 2026 Robert Nemitz, K9SAT. Morse AI, including the network supplie
 and open source under the MIT License. You may use it, change it and share it, as long as you keep
 the copyright and license notice with it. It comes with no warranty. The full text is in LICENSE.txt
 (LICENSE on GitHub).
+
+words.txt is adapted from [wordfreq](https://github.com/rspeer/wordfreq) by Robyn Speer and is under
+its own license, CC BY-SA 4.0.
 
 Python, PyTorch and the other packages it installs have their own licenses, and so do callsign lists
 such as MASTER.SCP, which are not included.

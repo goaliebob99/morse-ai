@@ -5,6 +5,15 @@ Entries 0.2 to 0.13 were written afterwards by comparing the saved program files
 Where a date is not certain it is left out. All of 0.1 to 0.13 were made between 26 and 30 December 2026.
 
 
+0.20   31 December 2026
+  - New in listen: likely words. Doubtful words are read again by their sense, with CW shorthand counted as words. The copy as
+    heard is always shown too. Never used in contest mode, and letters in callsigns, reports and numbers are never changed.
+    Whole words right in a W1AW bulletin rose from 316 to 337 of 384; in simulated hand-sent contacts, from 92% to 94%
+    (good signals) and from 69% to 75% (weak ones).
+  - --no-repair turns it off.
+  - New network supplied, m19: 97.3% of letters right on two real contests, against 96.7% for m14.
+  - words.txt added: a list of English words and how common they are, adapted from wordfreq (CC BY-SA 4.0).
+
 0.19   31 December 2026
   - New version numbers: 18 becomes 0.18, and this one is 0.19.
   - README.txt rewritten for other users, with every command and option. CHANGELOG.txt added. Both now come with every version.

@@ -44,13 +44,14 @@ except ImportError:
 try:
     import airtest
     import combine
+    import sense
     from recorder import Archive, AudioInput, measure_snr, read_audio
     from registry import Registry
 except ImportError as e:
     sys.exit(f"{e.name}.py is missing. Copy it into the same folder as morse_ai.py.")
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-VERSION = "0.19"
+VERSION = "0.20"
 DEFAULT_MODEL = os.path.join(HERE, "morse_model.pt")
 
 MORSE = {
@@ -2691,7 +2692,7 @@ main.solo .txt{font-size:26px}
 #board .candidate b{font-weight:400}#board table{border-spacing:0;font-size:14px;margin:4px 0 6px}#board td{padding:1px 12px 1px 0;vertical-align:top}
 #board td:first-child{text-align:right;font-variant-numeric:tabular-nums}#board caption{text-align:left;color:var(--dim);padding-top:4px}
 #sens{color:var(--dim)}#sens[hidden]{display:none}select{background:var(--panel);color:var(--text);border:1px solid var(--line);font:inherit;padding:3px 6px}
-#hist .heard{color:var(--dim)}#hist .ev{color:var(--call)}#hist .info{color:var(--dim)}
+#hist .heard{color:var(--dim)}#hist .fix{text-decoration:underline dotted;text-underline-offset:4px;color:var(--call)}#hist .asheard{display:block;color:var(--dim);font-size:.85em}#hist .ev{color:var(--call)}#hist .info{color:var(--dim)}
 </style></head><body>
 <header><span id="freq"></span><span id="status">Connecting</span>
 <label id="sens" hidden>Callsign sensitivity <select id="sel"><option value="aggressive">Aggressive</option><option value="balanced">Balanced</option><option value="strict">Strict</option></select></label>
@@ -2759,7 +2760,7 @@ const on={
   if(!drawn||drawn>m.t)drawn=m.t;ahead=m.ahead;letters.push(...m.chars.filter(c=>c[0]!=' '));live(m);
   $('fill').style.width=Math.max(0,Math.min(100,(m.level+60)/60*100))+'%';const clip=m.level>-1,none=m.level<-75;
   $('fill').style.background=clip?'var(--warn)':'';$('lvtxt').textContent=clip?'too loud':none?'no sound':''},
- line(m){hist('',[[m.time,'hz'],[m.hz+' Hz','hz'],[m.text],...(m.heard?[['   '+m.heard,'heard']]:[])])},
+ line(m){hist('',[[m.time,'hz'],[m.hz+' Hz','hz'],...(m.words?m.words.flatMap((w,i)=>[...(i?[[' ']]:[]),w[1]?[w[0],'fix']:[w[0]]]):[[m.text]]),...(m.heard?[['   '+m.heard,'heard']]:[]),...(m.words?[['heard: '+m.text,'asheard']]:[])])},
  call(m){$('who').textContent=m.call;$('sent').textContent='';note(Math.round(m.conf*100)+'% sure'+(m.dupe?', worked before':'')+(m.hint?', '+m.hint:''),m.dupe||m.conf<.9)},
  exchange(m){$('who').textContent=m.call;$('sent').textContent=m.got||'?';note(m.got?Math.round(m.conf*100)+'% sure':'exchange missed',!m.got||m.conf<.9)},
  clear(){$('who').textContent='\u00a0';$('sent').textContent='';note('')},
@@ -3496,6 +3497,10 @@ def cmd_listen(a):
     radio, repeats = N1MM(a.n1mm_port, a.n1mm_group) if a.n1mm else None, Repeats(not a.no_combine)
     if view and rig:
         view.send("freq", mhz=rig.freq / 1e6)
+    senses = None if a.no_repair else sense.Sense()
+    if senses and not senses.ready:
+        print("words.txt is missing, so doubtful words will not be repaired. Unzip the program again to get it back.")
+        senses = None
     tape, taped = None, 0.0
     if a.record:
         import wave
@@ -3528,12 +3533,22 @@ def cmd_listen(a):
                 engine.feed(whole(words, d, f), d.done, f)
             except Exception:
                 trouble(f"callsign rules on {[tuple(w) for w in words]}")
+            second = None
+            if senses:                           # a second reading, by the sense of the words
+                try:
+                    second = sense.second_reading(senses, cs, track["post"] if track else [], C2I, FRAME_S)
+                except Exception:
+                    trouble("repairing words")
+            if second:                           # below it goes the copy before any space was moved
+                second, text = [(w if changed else spaced(w), changed) for w, changed in second], decoded
             stamp = time.strftime("%H:%M:%S")
             line = f"{stamp}  " + (f"{rig.freq / 1e6:.4f} MHz  " if rig else "") + f"{f:4.0f} Hz  {text}" + (f"      ({fixed})" if fixed else "")
+            if second:
+                line += "\n" + " " * (18 + 13 * bool(rig)) + "likely: " + " ".join(w for w, _ in second)
             print(line, flush=True)
             if view:
-                view.send("line", time=stamp, hz=round(f), text=text,
-                          heard=fixed or (f"decoded without spaces as {decoded}" if decoded != text else ""))
+                view.send("line", time=stamp, hz=round(f), text=text, words=second,
+                          heard=fixed or (f"decoded without spaces as {decoded}" if decoded != text and not second else ""))
             if log:
                 log.write(line + "\n"); log.flush()
 
@@ -3563,6 +3578,8 @@ def cmd_listen(a):
                         d.reset()
                         overs.open = {}
                         repeats.reset()
+                        if senses:
+                            senses.reset()
                         if engine:
                             engine.retune()
                         if learner:
@@ -3590,6 +3607,8 @@ def cmd_listen(a):
                     d.reset()
                     overs.open = {}
                     repeats.reset()
+                    if senses:
+                        senses.reset()
                     if engine:
                         engine.retune()
                     shown, skip = None, 2
@@ -3816,6 +3835,7 @@ def main():
     s.add_argument("--n1mm-port", type=int, default=12060)
     s.add_argument("--n1mm-group", default=N1MM.GROUP, help="multicast address N1MM sends to")
     s.add_argument("--single", action="store_true", help="follow one station instead of reading them all")
+    s.add_argument("--no-repair", action="store_true", help="show only what was heard, without likely words for doubtful ones")
     s.add_argument("--learn", action="store_true", help="same as --collect; it no longer trains on its own copy")
     s.add_argument("--master", action="store_true",
                    help="also train at full power, only while CW is being received")

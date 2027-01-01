@@ -201,22 +201,28 @@ Also in version 16: the first letters of a new signal are no longer lost at 1 s 
 
 On the PC, `python morse_ai.py models` is the authority.
 
-## Planned for 0.20: repairing doubtful words from their sense (not built yet)
+## Likely words, v0.20 (`sense.py`, `words.txt`)
 
-For bulletins and conversations. On by default in `listen`, never in `contest`. Asked for by K9SAT, 31 Dec 2026.
+For bulletins and conversations, in `listen` only. Asked for by K9SAT, 31 Dec 2026. Each finished line is divided into words at the least total cost: how
+common each word is, each space moved, each letter changed, and how much worse the sound fits. Rules, all of them checked in `test_sense.py`:
 
-Evidence, m19 on ARLP052: 75% of wrong letters had a confidence below 0.9, against 5% of right ones.
+1. A letter above 0.9 confidence is never changed. Evidence: on ARLP052 75% of wrong letters were below it, against 5% of right ones.
+2. Shorthand counts as words. Callsigns, reports, numbers, grids, names and places keep their letters.
+3. Every piece made by moving a space must be a word. Scraps of one to three letters must be very common ones.
+4. Letters are questioned only in a line that is at least 60% sense already. Two answers within 2 nats: left alone.
+5. A letter broken in two (W as AT, O as MT) is rejoined only for common words.
+6. Short words (under 4 letters) are never repaired by letter: on rough copy nearly all such guesses were wrong.
 
-1. A clearly heard word is never changed, whether or not it is a known word.
-2. CW shorthand counts as words: ES, UR, RST, FB, OM, ANT, WX, HW, CPY, TNX, FER, 73, Q-signals and a few hundred more.
-3. An unknown word with a doubtful letter may be repaired only if the result is a known word or shorthand AND the audio fits it nearly as well.
-4. Two good answers: leave it as heard, marked doubtful.
-5. An odd word that is sent again is that operator's own; accept it for the rest of the contact.
-6. Never change callsigns, reports, numbers, grids, names or places.
-7. Join words split by a wrong space (39 in the bulletin) by the same tests.
-8. Show the repaired text with changed words marked and the original at hand. Logs and recordings keep what was heard. A switch turns it off.
+| Test, m19 | As heard | With likely words |
+|---|---|---|
+| W1AW ARLP052, whole words of 384 | 316 | 337 |
+| Simulated hand-sent contacts, -4 dB, 325 words | 91.7% | 93.8% |
+| The same at -10 dB | 68.6% | 74.5% |
 
-Ship only if it repairs far more than it breaks, on ARLP052 and on hand-sent contacts full of shorthand.
+The simulated contacts were written before any result was seen, but two rules were mended after the first look at them (WARM read as QRM, FROM as UR OM).
+Straight Key Night, 1 Jan 2027 UTC, about 75 minutes of hand-sent contacts: about 130 words changed. There is no answer key. The rules were adjusted on these
+recordings, so they are not an independent test. The next ones will be.
+Not solved: senders whose letters break up (K6UWT), long words with two errors, and spaces inside a garbled stretch.
 
 ## Third real test: W1AW bulletin ARLP052 (40 m, 31 Dec 2026, 22:02 to 22:26 UTC)
 
@@ -236,6 +242,7 @@ held nearly half the errors. Most errors are single letters inside ordinary word
 
 ## Log
 
+- 31 Dec 2026, v0.20: likely words in `listen`; m19 supplied. Checks added: 16 sense.
 - 31 Dec 2026, v0.19: new numbering, README.txt and CHANGELOG.txt in every release (`release.py` enforces it), `--version`, `--radio`. To do for sharing: installer, setup screen,
   slower and AMD cards, test on an Icom, a one-step command to zip recordings.
 - 31 Dec 2026, v18: new practice signals and exam, real-air exam (`airtest.py`), `master --from`, `models air`. Checks added: 4 practice.
