@@ -240,6 +240,12 @@ First long plain text with a published answer key: 1832 letters and figures, 18 
 Strength of each letter against errors (m17): above 0 dB in 2500 Hz 98.8% right, below -10 dB 91.1%. A fifth of the letters were below -10 dB and
 held nearly half the errors. Most errors are single letters inside ordinary words. Next: use the sense of the words, as a listener does.
 
+## To fix in 0.21 (seen while replaying the 31 Dec CWT for screenshots)
+
+- The cut number 4T5T (TIM 4T5T, member 4050) is listed as a callsign, and as Confirmed after three hearings. In a contest, a word after a name that reads
+  as a number with T for 0 should count as the exchange.
+- SEND YOUR CALL stays up while the running station is already working somebody else.
+
 ## Log
 
 - 31 Dec 2026, v0.20: likely words in `listen`; m19 supplied. Checks added: 16 sense.
